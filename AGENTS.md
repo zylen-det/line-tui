@@ -69,3 +69,10 @@ and actions. Do not print credentials, encrypted chunks, or raw server bodies.
 Keep upstream copyright/license notices and protocol provenance. Consult the
 repo-local LINE implementation skill when new behavior needs protocol evidence.
 CLI usage and validation notes are in docs/CLI.md. PLAN.md is local and Git-ignored.
+
+## Testing
+
+- Prefer e2e: tests prove the built thing works (real binary/app/user flows), not that functions match expectations.
+- Delete tests whose scope duplicates e2e or each other.
+- Unit tests only for what e2e cannot reasonably cover (pure algorithms, edge parsing); state why.
+- Expect total LOC to shrink when refactoring tests.
