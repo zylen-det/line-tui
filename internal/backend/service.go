@@ -1,0 +1,925 @@
+package backend
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/kongesque/line-cli/internal/events"
+	"github.com/kongesque/line-cli/internal/messaging"
+	"github.com/kongesque/line-cli/internal/session"
+	"github.com/kongesque/line-cli/pkg/line"
+)
+
+// Service is the domain-facing boundary between the TUI and LINE protocol/session core.
+type Service interface {
+	HasSession(ctx context.Context) (ok bool, mid string, name string, err error)
+	StartQRLogin(ctx context.Context, emit func(AuthEvent)) error
+	LoginEmail(ctx context.Context, email, password string, requirePIN bool, emit func(AuthEvent)) error
+	ListChats(ctx context.Context, includeInactive bool) ([]Chat, error)
+	LoadHistory(ctx context.Context, chatID string, limit int) ([]Message, error)
+	LoadHistoryPage(ctx context.Context, chatID string, limit int, cursor string) (*HistoryPage, error)
+	LoadDetails(ctx context.Context, chatID string) (*ChatDetails, error)
+	SendText(ctx context.Context, chatID, text, replyToID string) (*Message, error)
+	SendFile(ctx context.Context, chatID, filePath, replyToID string) (*Message, error)
+	React(ctx context.Context, chatID, messageID, reaction string, remove bool) error
+	Unsend(ctx context.Context, chatID, messageID string) error
+	MarkRead(ctx context.Context, chatID, messageID string) error
+	DownloadFile(ctx context.Context, chatID, messageID, destDir string) (string, error)
+	RunWatcher(ctx context.Context, emit func(WatchEvent)) error
+}
+
+type LineService struct {
+	manager *session.Manager
+	lockFn  func() (func(), error)
+
+	namesMu sync.RWMutex
+	names   map[string]string
+	selfMID string
+}
+
+func NewLineService(manager *session.Manager, lockFn func() (func(), error)) *LineService {
+	if lockFn == nil {
+		lockFn = session.Lock
+	}
+	manager.LoginTransport = line.TransportLEGY
+	return &LineService{
+		manager: manager,
+		lockFn:  lockFn,
+		names:   make(map[string]string),
+	}
+}
+
+func (s *LineService) withLock(ctx context.Context, fn func() error) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		unlock, err := s.lockFn()
+		if errors.Is(err, session.ErrBusy) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+				continue
+			}
+		}
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		return fn()
+	}
+}
+
+func (s *LineService) HasSession(ctx context.Context) (bool, string, string, error) {
+	var ok bool
+	var mid, name string
+	err := s.withLock(ctx, func() error {
+		st, err := s.manager.Store.Load()
+		if errors.Is(err, session.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if st == nil || st.Invalidated || st.AccessToken == "" {
+			return nil
+		}
+		ok = true
+		mid = st.MID
+		name = st.Email
+		s.namesMu.Lock()
+		s.selfMID = st.MID
+		s.namesMu.Unlock()
+		return nil
+	})
+	return ok, mid, name, err
+}
+
+func (s *LineService) StartQRLogin(ctx context.Context, emit func(AuthEvent)) error {
+	return s.withLock(ctx, func() error {
+		s.manager.LoginTransport = line.TransportLEGY
+		snapshot, err := s.manager.PrepareLogin(ctx)
+		if err != nil {
+			return err
+		}
+		if err := s.manager.CheckLogin(ctx, snapshot); err != nil {
+			return err
+		}
+		profile, err := s.manager.LoginQR(ctx, func(ev session.QRLoginEvent) error {
+			switch ev.Kind {
+			case session.QRLoginCode:
+				emit(AuthEvent{State: AuthQRWaiting, QRURL: ev.URL, Attempt: ev.Attempt})
+			case session.QRLoginExpired:
+				emit(AuthEvent{State: AuthQRWaiting, Message: "QR code expired, refreshing...", Attempt: ev.Attempt})
+			case session.QRLoginScanned:
+				emit(AuthEvent{State: AuthQRScanned, Message: "QR scanned! Confirm on your phone..."})
+			case session.QRLoginPIN:
+				emit(AuthEvent{State: AuthQRPIN, PIN: ev.PIN, Message: "Enter this PIN on your phone"})
+			case session.QRLoginPhoneAccepted:
+				emit(AuthEvent{State: AuthQRScanned, Message: "Phone accepted, finishing sign-in..."})
+			case session.QRLoginApproved:
+				emit(AuthEvent{State: AuthQRScanned, Message: "Approved, saving session..."})
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if profile == nil {
+			return errors.New("QR login returned no completed profile")
+		}
+		s.namesMu.Lock()
+		s.selfMID = profile.Mid
+		if profile.DisplayName != "" {
+			s.names[profile.Mid] = sanitizeText(profile.DisplayName)
+		}
+		s.namesMu.Unlock()
+		emit(AuthEvent{State: AuthReady, Message: "Signed in as " + sanitizeText(profile.DisplayName)})
+		return nil
+	})
+}
+
+func (s *LineService) LoginEmail(ctx context.Context, email, password string, requirePIN bool, emit func(AuthEvent)) error {
+	return s.withLock(ctx, func() error {
+		s.manager.LoginTransport = line.TransportLEGY
+		snapshot, err := s.manager.PrepareLogin(ctx)
+		if err != nil {
+			return err
+		}
+		if err := s.manager.CheckLogin(ctx, snapshot); err != nil {
+			return err
+		}
+		profile, err := s.manager.EmailLoginContext(ctx, email, password, session.EmailLoginOptions{RequirePIN: requirePIN}, func(pin string, isCert bool) error {
+			msg := "Enter this PIN on your phone to confirm sign-in"
+			if isCert {
+				msg = "Confirm sign-in on your phone"
+			}
+			emit(AuthEvent{State: AuthEmailPIN, PIN: pin, Message: msg})
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if profile == nil {
+			return errors.New("email login returned no completed profile")
+		}
+		s.namesMu.Lock()
+		s.selfMID = profile.Mid
+		if profile.DisplayName != "" {
+			s.names[profile.Mid] = sanitizeText(profile.DisplayName)
+		}
+		s.namesMu.Unlock()
+		emit(AuthEvent{State: AuthReady, Message: "Signed in as " + sanitizeText(profile.DisplayName)})
+		return nil
+	})
+}
+
+func (s *LineService) ListChats(ctx context.Context, includeInactive bool) ([]Chat, error) {
+	var chats []Chat
+	err := s.withLock(ctx, func() error {
+		if st, err := s.manager.Store.Load(); err == nil && st != nil {
+			s.namesMu.Lock()
+			s.selfMID = st.MID
+			s.namesMu.Unlock()
+		}
+		seen := make(map[string]bool)
+		cursors := make(map[string]bool)
+		opts := line.MessageBoxesOptions{
+			MessageBoxCountLimit:           100,
+			WithUnreadCount:                true,
+			ActiveOnly:                     !includeInactive,
+			LastMessagesPerMessageBoxCount: 1,
+		}
+		for {
+			var resp *line.MessageBoxesResponse
+			if err := s.manager.DoContext(ctx, func(api session.API) (err error) {
+				resp, err = api.GetMessageBoxesContext(ctx, opts)
+				return
+			}); err != nil {
+				return err
+			}
+			if resp == nil {
+				return errors.New("LINE returned an empty chat response")
+			}
+			for _, box := range resp.MessageBoxes {
+				if seen[box.ID] {
+					continue
+				}
+				seen[box.ID] = true
+				var updatedAt int64
+				if box.LastDeliveredMessageID != nil {
+					updatedAt, _ = box.LastDeliveredMessageID.DeliveredTime.Int64()
+				}
+				var preview string
+				for _, m := range box.LastMessages {
+					ts, _ := m.CreatedTime.Int64()
+					updatedAt = max(updatedAt, ts)
+					if preview == "" {
+						preview = summarizeRawMessage(&m)
+					}
+				}
+				unread := 0
+				unreadKnown := box.UnreadCount != ""
+				if unreadKnown {
+					if n, err := box.UnreadCount.Int64(); err == nil && n > 0 {
+						unread = int(n)
+					}
+				}
+				chats = append(chats, Chat{
+					ID:            box.ID,
+					Kind:          chatKindFromID(box.ID),
+					LastMessage:   preview,
+					LastMessageAt: updatedAt,
+					UnreadCount:   unread,
+					UnreadKnown:   unreadKnown,
+					IsActive:      true,
+					AccentColorID: AccentIDForMID(box.ID),
+				})
+			}
+			if !resp.HasNext {
+				break
+			}
+			if len(resp.MessageBoxes) == 0 {
+				break
+			}
+			next := resp.MessageBoxes[len(resp.MessageBoxes)-1].ID
+			if next == "" || cursors[next] {
+				break
+			}
+			cursors[next] = true
+			opts.MinChatID = next
+		}
+		if err := s.resolveChatNames(ctx, chats); err != nil {
+			// Best-effort naming: keep going even if some names fail, unless auth failed.
+			if line.IsAuthError(session.ProtocolError(err)) {
+				return err
+			}
+		}
+		sort.SliceStable(chats, func(i, j int) bool {
+			return chats[i].LastMessageAt > chats[j].LastMessageAt
+		})
+		return nil
+	})
+	return chats, err
+}
+
+func (s *LineService) resolveChatNames(ctx context.Context, chats []Chat) error {
+	var direct, groups, rooms []string
+	for _, c := range chats {
+		switch c.Kind {
+		case ChatDirect:
+			direct = append(direct, c.ID)
+		case ChatRoom:
+			rooms = append(rooms, c.ID)
+		default:
+			groups = append(groups, c.ID)
+		}
+	}
+	names := make(map[string]string)
+	for start := 0; start < len(direct); start += 100 {
+		batch := direct[start:min(start+100, len(direct))]
+		var resp *line.ContactsResponse
+		if err := s.manager.DoContext(ctx, func(api session.API) (err error) {
+			resp, err = api.GetContactsV2Context(ctx, batch)
+			return
+		}); err != nil {
+			return err
+		}
+		if resp != nil {
+			for id, w := range resp.Contacts {
+				if name := sanitizeText(w.Contact.EffectiveDisplayName()); name != "" {
+					names[id] = name
+				}
+			}
+		}
+	}
+	for _, id := range direct {
+		if names[id] != "" {
+			continue
+		}
+		var bp *line.BuddyProfile
+		if err := s.manager.DoContext(ctx, func(api session.API) (err error) {
+			bp, err = api.GetBuddyProfileContext(ctx, id)
+			return
+		}); err == nil && bp != nil && bp.DisplayName != "" {
+			names[id] = sanitizeText(bp.DisplayName)
+		}
+	}
+	for start := 0; start < len(groups); start += 20 {
+		batch := groups[start:min(start+20, len(groups))]
+		var resp *line.GetChatsResponse
+		if err := s.manager.DoContext(ctx, func(api session.API) (err error) {
+			resp, err = api.GetChatsContext(ctx, batch, false, false)
+			return
+		}); err != nil {
+			return err
+		}
+		if resp != nil {
+			for _, ch := range resp.Chats {
+				if name := sanitizeText(ch.ChatName); name != "" {
+					names[ch.ChatMid] = name
+				}
+			}
+		}
+	}
+	if len(rooms) > 0 {
+		for start := 0; start < len(rooms); start += 20 {
+			batch := rooms[start:min(start+20, len(rooms))]
+			var roomList []line.Room
+			if err := s.manager.DoContext(ctx, func(api session.API) (err error) {
+				roomList, err = api.GetRoomsV2Context(ctx, batch)
+				return
+			}); err != nil {
+				return err
+			}
+			for i, r := range roomList {
+				rid := r.Mid
+				if rid == "" && len(roomList) == len(batch) {
+					rid = batch[i]
+				}
+				var memberNames []string
+				for _, c := range r.Contacts {
+					if c.Mid != "" {
+						if n := sanitizeText(c.EffectiveDisplayName()); n != "" {
+							names[c.Mid] = n
+							if c.Mid != s.getSelfMID() {
+								memberNames = append(memberNames, n)
+							}
+						}
+					}
+				}
+				if len(memberNames) > 0 {
+					sort.Strings(memberNames)
+					names[rid] = strings.Join(memberNames, ", ")
+				}
+			}
+		}
+	}
+
+	s.namesMu.Lock()
+	for k, v := range names {
+		if v != "" {
+			s.names[k] = v
+		}
+	}
+	s.namesMu.Unlock()
+
+	for i := range chats {
+		if n := names[chats[i].ID]; n != "" {
+			chats[i].Title = n
+		} else {
+			chats[i].Title = chats[i].ID
+		}
+	}
+	return nil
+}
+
+func (s *LineService) LoadHistory(ctx context.Context, chatID string, limit int) ([]Message, error) {
+	page, err := s.LoadHistoryPage(ctx, chatID, limit, "")
+	if err != nil {
+		return nil, err
+	}
+	return page.Messages, nil
+}
+
+func (s *LineService) LoadHistoryPage(ctx context.Context, chatID string, limit int, cursor string) (*HistoryPage, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 100
+	}
+	var pageOut *HistoryPage
+	err := s.withLock(ctx, func() error {
+		mc, err := messaging.New(s.manager)
+		if err != nil {
+			return err
+		}
+		var rawMsgs []messaging.Message
+		var nextCursor string
+		var exhausted bool
+
+		hp, err := mc.HistoryPageContext(ctx, chatID, limit, cursor)
+		if err != nil {
+			// Some chats (e.g. system/OA notices) contain messages that fail
+			// HistoryPageContext's strict peer-match check; fall back on initial load.
+			if cursor == "" {
+				fallback, fbErr := mc.HistoryContext(ctx, chatID, limit)
+				if fbErr != nil {
+					return err
+				}
+				rawMsgs = fallback
+				exhausted = true
+			} else {
+				return err
+			}
+		} else {
+			rawMsgs = hp.Messages
+			nextCursor = hp.NextCursor
+			exhausted = hp.Exhausted || hp.NextCursor == ""
+		}
+
+		out := make([]Message, 0, len(rawMsgs))
+		var unknownMids []string
+		seenUnknown := make(map[string]bool)
+		for _, m := range rawMsgs {
+			bm := s.convertMessage(chatID, m)
+			if bm.SenderName == "" && bm.SenderMID != "" && !seenUnknown[bm.SenderMID] {
+				seenUnknown[bm.SenderMID] = true
+				unknownMids = append(unknownMids, bm.SenderMID)
+			}
+			out = append(out, bm)
+		}
+		if len(unknownMids) > 0 {
+			s.lookupContactNames(ctx, unknownMids)
+			for i := range out {
+				if out[i].SenderName == "" {
+					out[i].SenderName = s.lookupCachedName(out[i].SenderMID)
+				}
+			}
+		}
+		// Sort oldest -> newest for conversation display.
+		sort.SliceStable(out, func(i, j int) bool {
+			if !out[i].SentAt.Equal(out[j].SentAt) {
+				return out[i].SentAt.Before(out[j].SentAt)
+			}
+			return out[i].ID < out[j].ID
+		})
+		pageOut = &HistoryPage{
+			Messages:   out,
+			NextCursor: nextCursor,
+			Exhausted:  exhausted,
+		}
+		return nil
+	})
+	return pageOut, err
+}
+
+func (s *LineService) LoadDetails(ctx context.Context, chatID string) (*ChatDetails, error) {
+	var details *ChatDetails
+	err := s.withLock(ctx, func() error {
+		self := s.getSelfMID()
+		ch := Chat{
+			ID:            chatID,
+			Kind:          chatKindFromID(chatID),
+			Title:         s.lookupCachedName(chatID),
+			AccentColorID: AccentIDForMID(chatID),
+		}
+		var members []Member
+		switch ch.Kind {
+		case ChatGroup:
+			var resp *line.GetChatsResponse
+			if err := s.manager.DoContext(ctx, func(api session.API) (err error) {
+				resp, err = api.GetChatsContext(ctx, []string{chatID}, true, true)
+				return
+			}); err != nil {
+				return err
+			}
+			if resp != nil && len(resp.Chats) > 0 {
+				gc := resp.Chats[0]
+				if gc.ChatName != "" {
+					ch.Title = sanitizeText(gc.ChatName)
+				}
+				if gc.Extra.GroupExtra != nil {
+					var mids []string
+					for mid := range gc.Extra.GroupExtra.MemberMids {
+						mids = append(mids, mid)
+					}
+					s.lookupContactNames(ctx, mids)
+					sort.Strings(mids)
+					for _, mid := range mids {
+						members = append(members, Member{
+							MID:       mid,
+							Name:      s.lookupCachedName(mid),
+							IsCurrent: mid == self,
+						})
+					}
+				}
+			}
+		case ChatRoom:
+			var rooms []line.Room
+			if err := s.manager.DoContext(ctx, func(api session.API) (err error) {
+				rooms, err = api.GetRoomsV2Context(ctx, []string{chatID})
+				return
+			}); err != nil {
+				return err
+			}
+			if len(rooms) > 0 {
+				r := rooms[0]
+				for _, c := range r.Contacts {
+					n := sanitizeText(c.EffectiveDisplayName())
+					if n == "" {
+						n = c.Mid
+					}
+					members = append(members, Member{
+						MID:       c.Mid,
+						Name:      n,
+						IsCurrent: c.Mid == self,
+					})
+				}
+			}
+		default:
+			s.lookupContactNames(ctx, []string{chatID})
+			ch.Title = s.lookupCachedName(chatID)
+			members = []Member{{MID: chatID, Name: ch.Title}}
+		}
+		details = &ChatDetails{Chat: ch, Members: members}
+		return nil
+	})
+	return details, err
+}
+
+func (s *LineService) SendText(ctx context.Context, chatID, text, replyToID string) (*Message, error) {
+	var sent *Message
+	err := s.withLock(ctx, func() error {
+		mc, err := messaging.New(s.manager)
+		if err != nil {
+			return err
+		}
+		res, err := mc.SendMentionsWithOptionsContext(ctx, chatID, text, replyToID, nil, messaging.SendOptions{AllowPlaintext: true})
+		if err != nil {
+			return err
+		}
+		self := s.getSelfMID()
+		sent = &Message{
+			ID:             res.ID,
+			ChatID:         chatID,
+			SenderMID:      self,
+			SenderName:     "You",
+			SenderAccentID: AccentIDForMID(self),
+			IsOutgoing:     true,
+			SentAt:         time.Now(),
+			Kind:           "text",
+			Text:           text,
+			ReplyToID:      replyToID,
+			SendState:      SendSucceeded,
+			Status:         "ok",
+		}
+		return nil
+	})
+	return sent, err
+}
+
+func (s *LineService) SendFile(ctx context.Context, chatID, filePath, replyToID string) (*Message, error) {
+	var sent *Message
+	err := s.withLock(ctx, func() error {
+		info, err := os.Stat(filePath)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return errors.New("cannot send a directory")
+		}
+		if info.Size() > messaging.MaxAttachmentBytes {
+			return fmt.Errorf("file exceeds 20 MiB limit (%d bytes)", info.Size())
+		}
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			return err
+		}
+		name := filepath.Base(filePath)
+		att := messaging.Attachment{Name: name, Data: data}
+		if err := att.Validate(); err != nil {
+			return err
+		}
+		mc, err := messaging.New(s.manager)
+		if err != nil {
+			return err
+		}
+		res, err := mc.SendFileWithOptionsContext(ctx, chatID, att, replyToID, messaging.SendOptions{AllowPlaintext: true})
+		if err != nil {
+			return err
+		}
+		self := s.getSelfMID()
+		sent = &Message{
+			ID:             res.ID,
+			ChatID:         chatID,
+			SenderMID:      self,
+			SenderName:     "You",
+			SenderAccentID: AccentIDForMID(self),
+			IsOutgoing:     true,
+			SentAt:         time.Now(),
+			Kind:           "file",
+			FileName:       name,
+			FileSize:       int64(len(data)),
+			Text:           "[File: " + name + "]",
+			ReplyToID:      replyToID,
+			SendState:      SendSucceeded,
+			Status:         "ok",
+		}
+		return nil
+	})
+	return sent, err
+}
+
+func (s *LineService) React(ctx context.Context, chatID, messageID, reaction string, remove bool) error {
+	return s.withLock(ctx, func() error {
+		mc, err := messaging.New(s.manager)
+		if err != nil {
+			return err
+		}
+		_, err = mc.ReactContext(ctx, chatID, messageID, reaction, remove)
+		return err
+	})
+}
+
+func (s *LineService) Unsend(ctx context.Context, chatID, messageID string) error {
+	return s.withLock(ctx, func() error {
+		mc, err := messaging.New(s.manager)
+		if err != nil {
+			return err
+		}
+		_, err = mc.UnsendContext(ctx, chatID, messageID)
+		return err
+	})
+}
+
+func (s *LineService) MarkRead(ctx context.Context, chatID, messageID string) error {
+	return s.withLock(ctx, func() error {
+		mc, err := messaging.New(s.manager)
+		if err != nil {
+			return err
+		}
+		_, err = mc.MarkReadContext(ctx, chatID, messageID)
+		return err
+	})
+}
+
+func (s *LineService) DownloadFile(ctx context.Context, chatID, messageID, destDir string) (string, error) {
+	var outPath string
+	err := s.withLock(ctx, func() error {
+		mc, err := messaging.New(s.manager)
+		if err != nil {
+			return err
+		}
+		data, err := mc.DownloadFile(ctx, chatID, messageID)
+		if err != nil {
+			return err
+		}
+		if destDir == "" {
+			destDir = os.TempDir()
+		}
+		if err := os.MkdirAll(destDir, 0o755); err != nil {
+			return err
+		}
+		outPath = filepath.Join(destDir, fmt.Sprintf("line-%s.bin", messageID))
+		return os.WriteFile(outPath, data, 0o600)
+	})
+	return outPath, err
+}
+
+func (s *LineService) RunWatcher(ctx context.Context, emit func(WatchEvent)) error {
+	w := &events.Watcher{
+		Manager: s.manager,
+		Lock:    s.lockFn,
+		Out:     io.Discard,
+		Err:     io.Discard,
+		Emit: func(ctx context.Context, ev *events.Event) (bool, error) {
+			if ev == nil {
+				return false, nil
+			}
+			we := WatchEvent{
+				Kind:       ev.Event,
+				ChatID:     ev.ChatID,
+				Revision:   ev.Revision,
+				Connection: ConnectionOnline,
+			}
+			if ev.Message != nil {
+				bm := s.convertMessage(ev.ChatID, *ev.Message)
+				if bm.SenderName == "" && bm.SenderMID != "" {
+					s.lookupContactNames(ctx, []string{bm.SenderMID})
+					bm.SenderName = s.lookupCachedName(bm.SenderMID)
+				}
+				we.Message = &bm
+			}
+			emit(we)
+			return true, nil
+		},
+	}
+	emit(WatchEvent{Kind: "connection", Connection: ConnectionConnecting})
+	err := w.Run(ctx)
+	if err != nil && ctx.Err() == nil {
+		emit(WatchEvent{Kind: "error", Connection: ConnectionOffline, Err: err})
+	}
+	return err
+}
+
+func (s *LineService) getSelfMID() string {
+	s.namesMu.RLock()
+	defer s.namesMu.RUnlock()
+	return s.selfMID
+}
+
+func (s *LineService) lookupCachedName(mid string) string {
+	if mid == "" {
+		return ""
+	}
+	if mid == s.getSelfMID() {
+		return "You"
+	}
+	s.namesMu.RLock()
+	n := s.names[mid]
+	s.namesMu.RUnlock()
+	if n != "" {
+		return n
+	}
+	return mid
+}
+
+func (s *LineService) lookupContactNames(ctx context.Context, mids []string) {
+	var missing []string
+	s.namesMu.RLock()
+	for _, m := range mids {
+		if m != "" && m != s.selfMID && s.names[m] == "" {
+			missing = append(missing, m)
+		}
+	}
+	s.namesMu.RUnlock()
+	if len(missing) == 0 {
+		return
+	}
+	for start := 0; start < len(missing); start += 100 {
+		batch := missing[start:min(start+100, len(missing))]
+		var resp *line.ContactsResponse
+		if err := s.manager.DoContext(ctx, func(api session.API) (err error) {
+			resp, err = api.GetContactsV2Context(ctx, batch)
+			return
+		}); err == nil && resp != nil {
+			s.namesMu.Lock()
+			for id, w := range resp.Contacts {
+				if n := sanitizeText(w.Contact.EffectiveDisplayName()); n != "" {
+					s.names[id] = n
+				}
+			}
+			s.namesMu.Unlock()
+		}
+	}
+}
+
+func (s *LineService) convertMessage(chatID string, m messaging.Message) Message {
+	tsMs, _ := m.CreatedTime.Int64()
+	sentAt := time.UnixMilli(tsMs)
+	if tsMs == 0 {
+		sentAt = time.Now()
+	}
+	self := s.getSelfMID()
+	isOut := self != "" && m.From == self
+	senderName := s.lookupCachedName(m.From)
+	if isOut {
+		senderName = "You"
+	}
+	kind := m.Content.Kind
+	if kind == "" {
+		kind = "text"
+	}
+	text := m.Text
+	if (m.Status == "decryption_failed" || m.Content.Status == "decryption_failed") && text == "" {
+		kind = "unreadable"
+		text = "[Unreadable E2EE message]"
+	} else if text == "" {
+		switch kind {
+		case "image":
+			text = "[Photo]"
+		case "video":
+			text = "[Video]"
+		case "audio":
+			text = "[Audio]"
+		case "sticker":
+			text = "[Sticker]"
+		case "file":
+			if m.FileName != "" {
+				text = "[File: " + sanitizeText(m.FileName) + "]"
+			} else {
+				text = "[File]"
+			}
+		case "location":
+			text = "[Location]"
+		case "contact":
+			text = "[Contact]"
+		case "unsupported":
+			text = "[Unsupported message]"
+		default:
+			if kind != "" && kind != "text" {
+				text = "[" + kind + "]"
+			}
+		}
+	}
+	var fileSize int64
+	if m.Content.Attachment != nil && m.Content.Attachment.SizeBytes != nil {
+		fileSize = *m.Content.Attachment.SizeBytes
+	}
+
+	var reactions []Reaction
+	if len(m.Reactions) > 0 {
+		counts := make(map[int]int)
+		chosen := make(map[int]bool)
+		for _, r := range m.Reactions {
+			rt := r.ReactionType.PredefinedReactionType
+			if rt == 0 {
+				continue
+			}
+			counts[rt]++
+			if r.FromUserMID == self {
+				chosen[rt] = true
+			}
+		}
+		for rt, count := range counts {
+			emoji := line.PredefinedReactionEmoji[rt]
+			if emoji == "" {
+				emoji = "?"
+			}
+			reactions = append(reactions, Reaction{
+				Type:   rt,
+				Emoji:  emoji,
+				Name:   line.PredefinedReactionName[rt],
+				Count:  count,
+				Chosen: chosen[rt],
+			})
+		}
+		sort.Slice(reactions, func(i, j int) bool { return reactions[i].Type < reactions[j].Type })
+	}
+
+	return Message{
+		ID:             m.ID,
+		ChatID:         chatID,
+		SenderMID:      m.From,
+		SenderName:     senderName,
+		SenderAccentID: AccentIDForMID(m.From),
+		IsOutgoing:     isOut,
+		SentAt:         sentAt,
+		Kind:           kind,
+		Text:           sanitizeText(text),
+		FileName:       sanitizeText(m.FileName),
+		FileSize:       fileSize,
+		ReplyToID:      m.ReplyTo,
+		Encrypted:      m.Encrypted,
+		Status:         m.Status,
+		Error:          m.Error,
+		SendState:      SendNone,
+		Reactions:      reactions,
+	}
+}
+
+func chatKindFromID(id string) ChatKind {
+	if id == "" {
+		return ChatDirect
+	}
+	switch strings.ToLower(id[:1]) {
+	case "c":
+		return ChatGroup
+	case "r":
+		return ChatRoom
+	default:
+		return ChatDirect
+	}
+}
+
+func summarizeRawMessage(m *line.Message) string {
+	if m == nil {
+		return ""
+	}
+	if m.Text != "" {
+		return sanitizeText(m.Text)
+	}
+	switch m.ContentType {
+	case 1:
+		return "[Photo]"
+	case 2:
+		return "[Video]"
+	case 3:
+		return "[Audio]"
+	case 7:
+		return "[Sticker]"
+	case 14:
+		if fn := m.ContentMetadata["FILE_NAME"]; fn != "" {
+			return "[File: " + sanitizeText(fn) + "]"
+		}
+		return "[File]"
+	case 15:
+		return "[Location]"
+	default:
+		if len(m.Chunks) > 0 {
+			return "[Encrypted message]"
+		}
+		return ""
+	}
+}
+
+func sanitizeText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+}

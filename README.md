@@ -205,6 +205,7 @@ end-to-end encryption for every send.
 
 See [sending and encryption](https://kongesque.github.io/line-cli/guides/send/) and
 [session storage](https://kongesque.github.io/line-cli/guides/account/#storage-and-sign-out).
+`line-tui` defaults to a `0600` file-backed session (`~/.local/state/line-tui/session.json`, browser-profile-level security); pass `--storage=keychain` for OS keyring storage.
 
 ## Limitations
 
