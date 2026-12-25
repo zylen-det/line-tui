@@ -11,9 +11,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/kongesque/line-cli/internal/messaging"
-	"github.com/kongesque/line-cli/internal/session"
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/internal/messaging"
+	"github.com/zylen-det/line-tui/internal/session"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 type Event struct {
@@ -69,6 +69,9 @@ func (w *Watcher) state(generation string) (*session.State, error) {
 	}
 	if s.Invalidated {
 		return nil, session.ErrSessionInvalidated
+	}
+	if err := session.ValidateTransport(s); err != nil {
+		return nil, err
 	}
 	if generation != "" && s.Generation != generation {
 		return nil, errors.New("LINE login changed; restart line watch")

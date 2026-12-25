@@ -7,8 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kongesque/line-cli/internal/events"
-	"github.com/kongesque/line-cli/internal/session"
+	"github.com/zylen-det/line-tui/internal/events"
+	"github.com/zylen-det/line-tui/internal/session"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 type migrationWatchAPI struct {
@@ -25,7 +26,7 @@ func TestWatcherAcrossMigrationAndLogout(t *testing.T) {
 	for _, logout := range []bool{false, true} {
 		t.Run(map[bool]string{false: "checkpoint", true: "logout"}[logout], func(t *testing.T) {
 			rev := int64(172)
-			store, migrate := session.NewMigrationFixtureForTest(t, &session.State{Version: 1, MID: "synthetic-self", AccessToken: "synthetic-token", Generation: "same-login", WatchRevision: &rev, LastReqSeq: 73, NoE2EE: true})
+			store, migrate := session.NewMigrationFixtureForTest(t, &session.State{Version: 1, MID: "synthetic-self", AccessToken: "synthetic-token", Generation: "same-login", WatchRevision: &rev, LastReqSeq: 73, NoE2EE: true, Transport: line.TransportLEGY})
 			manager := session.NewManager(store)
 			manager.Now = func() time.Time { return time.UnixMilli(1) }
 			locked := false

@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/kongesque/line-cli/internal/fault"
-	"github.com/kongesque/line-cli/internal/session"
+	"github.com/zylen-det/line-tui/internal/fault"
+	"github.com/zylen-det/line-tui/internal/session"
 )
 
 // MutationError retains message identity, sequence, and every remote mutation

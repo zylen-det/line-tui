@@ -14,7 +14,7 @@ import (
 	"sync"
 	"unicode"
 
-	"github.com/kongesque/line-cli/pkg/thrift"
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
 
 //go:embed legy_schema.thrift

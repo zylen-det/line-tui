@@ -4,10 +4,8 @@ For supported versions and private vulnerability reporting, see the
 [security policy](../SECURITY.md).
 
 Contributor reference for encryption behavior and recorded security checks.
-For sending, encryption policy, and user-visible restrictions, use the
-[send guide](CLI.md#send-messages-and-files). Storage format and refresh details
-are in [SESSION.md](SESSION.md); user-facing changes belong in the
-[changelog](../CHANGELOG.md).
+Storage format and refresh details are in [SESSION.md](SESSION.md); user-facing
+changes belong in [CHANGELOG.md](../CHANGELOG.md).
 
 [Letter Sealing](#letter-sealing) · [Change record](#security-change-record) ·
 [Transport limits](#transport-and-response-limits) ·
@@ -31,13 +29,10 @@ settings; the capability checks below still apply.
 in OS-protected storage. `pkg/line/client.go` supports E2EE login and the explicit
 non-E2EE login response. The account password is never persisted.
 
-`pkg/e2ee/manager.go`, `pkg/runner.go`, and `pkg/ltsm` implement device/group key
-operations and the signing runtime. Generated LTSM code and embedded memory data
-are runtime dependencies, even though some functions are invoked indirectly.
-LEGY sessions, the default for new sign-ins, use `pkg/runner_go.go` instead: the
-same Letter Sealing operations in pure Go, without LTSM. It clears replaced login
-keys, unwrapped keychain plaintext, and released channel secrets. A failed V2
-encryption never falls back to V1.
+`pkg/e2ee/manager.go`, `pkg/runner_go.go`, and `pkg/crypto.go` implement device/group
+key operations and Letter Sealing in pure Go for LEGY sessions. The runner clears
+replaced login keys, unwrapped keychain plaintext, and released channel secrets.
+A failed V2 encryption never falls back to V1.
 
 ### Sending and reading
 

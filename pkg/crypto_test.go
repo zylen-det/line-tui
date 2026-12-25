@@ -1,4 +1,4 @@
-package ltsm
+package line
 
 import (
 	"crypto/rand"

@@ -14,10 +14,10 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/kongesque/line-cli/internal/events"
-	"github.com/kongesque/line-cli/internal/messaging"
-	"github.com/kongesque/line-cli/internal/session"
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/internal/events"
+	"github.com/zylen-det/line-tui/internal/messaging"
+	"github.com/zylen-det/line-tui/internal/session"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 // Service is the domain-facing boundary between the TUI and LINE protocol/session core.
@@ -127,6 +127,9 @@ func (s *LineService) HasSession(ctx context.Context) (bool, string, string, err
 		}
 		if st == nil || st.Invalidated || st.AccessToken == "" {
 			return nil
+		}
+		if err := session.ValidateTransport(st); err != nil {
+			return err
 		}
 		ok = true
 		mid = st.MID
@@ -1230,11 +1233,11 @@ func (s *LineService) convertMessage(chatID string, m messaging.Message) Message
 		StickerPackageID: stickerPkgID,
 		StickerID:        stickerID,
 		ReplyToID:        m.ReplyTo,
-		Encrypted:      m.Encrypted,
-		Status:         m.Status,
-		Error:          m.Error,
-		SendState:      SendNone,
-		Reactions:      reactions,
+		Encrypted:        m.Encrypted,
+		Status:           m.Status,
+		Error:            m.Error,
+		SendState:        SendNone,
+		Reactions:        reactions,
 	}
 }
 

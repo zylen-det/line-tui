@@ -11,10 +11,10 @@ import (
 	"syscall"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/kongesque/line-cli/internal/backend"
-	"github.com/kongesque/line-cli/internal/session"
-	"github.com/kongesque/line-cli/internal/tui"
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/internal/backend"
+	"github.com/zylen-det/line-tui/internal/session"
+	"github.com/zylen-det/line-tui/internal/tui"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 var version = "dev"

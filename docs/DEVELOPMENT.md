@@ -1,12 +1,11 @@
 # Development and releases
 
-Maintainer reference for builds, tests, fixtures, CI, and release publication.
+Maintainer reference for builds, tests, fixtures, and backend development.
 Start with [AGENTS.md](../AGENTS.md) for package ownership and contributor rules;
-for everyday usage, see the [CLI guide](CLI.md).
+for everyday usage, see [README.md](../README.md).
 
 [Build and checks](#build-and-checks) · [Test suites](#test-suites) ·
-[Platform integration](#platform-integration) · [Live tests](#live-line-checks) ·
-[Release checklist](#release-checklist)
+[Platform integration](#platform-integration) · [Live tests](#live-line-checks)
 
 Tests live beside the packages they exercise. Ordinary tests use synthetic data,
 fake APIs, and temporary storage. They do not require a LINE login. Requirements
@@ -16,51 +15,23 @@ Linux and Windows support `CGO_ENABLED=0`.
 ## Build and checks
 
 ```sh
-goimports -local "github.com/kongesque/line-cli" -w internal cmd/line pkg/line pkg/e2ee pkg/thrift pkg/runner.go pkg/runner_go.go
-go vet ./internal/... ./cmd/line ./pkg/line ./pkg/e2ee ./pkg/thrift ./pkg
-staticcheck ./internal/... ./cmd/line ./pkg/line ./pkg/e2ee ./pkg/thrift ./pkg
+goimports -local "github.com/zylen-det/line-tui" -w internal cmd/line-tui pkg
+go vet ./...
+staticcheck ./...
 ./build.sh
-./bin/line version
-./bin/line help
-./bin/line send --help
-./bin/line messages --help
+./bin/line-tui --version
+./bin/line-tui --help
 git diff --check
 ```
 
-When changing runner or LTSM test files, format those files too. Exclude generated
-`pkg/ltsm` from vet/staticcheck. The
-[CI workflow](https://github.com/kongesque/line-cli/blob/main/.github/workflows/cli.yml) runs the main package suite on Linux,
-macOS, and Windows, with native Linux Secret Service and Windows DPAPI checks.
-Its separate crypto job runs the full runner/LTSM regression command with
-`CGO_ENABLED=0`, a 20-minute test timeout, and a 30-minute job limit. Live LINE and
-disposable booted-VM checks remain manual.
-
-### Documentation site
-
-The documentation site in `site/` is generated from `docs/`, the READMEs,
-`CHANGELOG.md`, and `line help` output; see [the site README](https://github.com/kongesque/line-cli/blob/main/site/README.md).
-Documentation changes need no site edits, but run the strict build when you change
-headings, anchors, or links:
-
-```sh
-cd site && go test ./... && STRICT=1 ./build.sh
-```
-
-Translations must keep the same `##`/`###` heading structure as `CLI.md`; the site
-splits pages by heading position. If a commit edits a translation without
-retranslating it (for example, renaming headings), end the message with the
-trailer `Docs-Translation: stale` so the site keeps marking that page as behind. The
-[docs workflow](https://github.com/kongesque/line-cli/blob/main/.github/workflows/docs.yml)
-runs the strict build on pull requests that touch documentation or CLI help and
-deploys `main` to GitHub Pages.
+The [CI workflow](../.github/workflows/ci.yml) runs the package suite on Linux,
+macOS, and Windows with `CGO_ENABLED=0`. Live LINE checks remain manual.
 
 ## Test suites
 
 | Suite | Location | Execution |
 | --- | --- | --- |
-| CLI, sessions, messaging, events, input, updates, protocol, Thrift codec, and E2EE manager | `internal`, `cmd/line`, `pkg/line`, `pkg/thrift`, `pkg/e2ee` | Default contributor checks and the three-platform CI matrix |
-| Shared signing and crypto runtime | `pkg`, `pkg/ltsm` | Separate command and dedicated Linux CI job; includes slow stress tests |
-| Standalone systemd investigation tool | `scripts/systemd-probe` | Separate local command; ordinary tests use synthetic credentials and subprocess helpers |
+| TUI, backend, sessions, messaging, events, protocol, Thrift codec, and E2EE manager | `internal`, `cmd/line-tui`, `pkg/line`, `pkg/thrift`, `pkg/e2ee` | Default contributor checks and the three-platform CI matrix |
 | Native credential storage | OS-specific session tests | Linux requires an isolated private D-Bus session; Windows uses temporary DPAPI files |
 | Boot, systemd, and migration integration | Linux session tests and systemd probe | Explicitly enabled inside a disposable, booted Linux VM |
 | Live LINE history and watching | `internal/messaging/live_test.go`, `internal/events/live_test.go` | Explicit authorization and opt-in with a saved session |
@@ -87,13 +58,13 @@ request flags and reject malformed/missing success payloads.
 On macOS and Linux:
 
 ```sh
-go test -race ./internal/... ./cmd/line ./pkg/line/... ./pkg/e2ee ./pkg/thrift
+go test -race ./internal/... ./cmd/line-tui ./pkg/line/... ./pkg/e2ee ./pkg/thrift
 ```
 
 Windows CI uses the same package list without `-race`:
 
 ```sh
-go test ./internal/... ./cmd/line ./pkg/line/... ./pkg/e2ee ./pkg/thrift
+go test ./internal/... ./cmd/line-tui ./pkg/line/... ./pkg/e2ee ./pkg/thrift
 ```
 
 Read-only tests run every mutating command, explicit and guided, against hooks
@@ -139,31 +110,15 @@ terminal-restoration tests use Python 3's standard-library PTY support when
 available. OS-specific files use suffixes such as `_linux_test.go` and
 `_windows_test.go`; unsupported platforms exclude them automatically.
 
-### Runner and LTSM regressions
+### Pure-Go crypto tests
 
 ```sh
-go test -count=1 -timeout=20m ./pkg ./pkg/ltsm
+go test -count=1 ./pkg ./pkg/e2ee
 ```
 
-This suite exercises the transpiled Go runtime and its typed runner interface.
-It includes fixed signing/login-secret expectations, AES and message encryption
-roundtrips, deterministic message vectors, Curve25519 key lifecycle checks, and
-signing-cache stress tests. Run it without custom `SECURE_KEY` or `CLIENT_VERSION`
-environment overrides, because fixed expectations use the default protocol
-fixtures. It does not use saved personal LINE credentials or contact LINE.
-
-The generated LTSM package can take substantial time to compile from an empty
-cache. `-timeout` limits execution of each package's test binary, not compilation.
-Use the normal Go build cache and avoid redundant concurrent builds of this
-dependency. Some runner tests honor `-short`; a short run does not replace the
-full regression command above.
-
-Do not edit `pkg/ltsm/wbc_generated.go` or its embedded `data` files. The obsolete
-`TestReplayLTSMVectors` placeholder was retired: it was always skipped and
-referred to the removed Node/JSON IPC and wazero runners. Current executable
-coverage includes `TestGetSignatureFromRunner`, `TestSignFullFlow`,
-`TestAesKeyEncryptDecrypt`, `TestCurve25519KeyGenerateAndDestroy`, and the V1/V2
-message encryption and vector tests.
+This suite exercises the pure-Go Letter Sealing primitives (`pkg/crypto.go`),
+the LEGY runner (`pkg/runner_go.go`), and `pkg/e2ee.Manager`. It does not use
+saved personal LINE credentials or contact LINE.
 
 ### Standalone probe tests
 
@@ -325,7 +280,7 @@ the [changelog](../CHANGELOG.md) until a version and release date are chosen.
 
 Use a clean checkout and the reviewed Go compiler. Run the
 [main contributor suite](#main-contributor-suite),
-[runner/LTSM regressions](#runner-and-ltsm-regressions),
+[pure-Go crypto tests](#pure-go-crypto-tests),
 [build and checks](#build-and-checks), and
 [security scans](#security-regression-and-release-checks). Also run:
 
@@ -334,8 +289,7 @@ sh -n scripts/install-release.sh
 ```
 
 `staticcheck` must be installed separately. The test sections above describe
-platform-specific requirements, opt-ins, and fixtures. Do not edit generated
-`pkg/ltsm` code or include it in vet/staticcheck.
+platform-specific requirements, opt-ins, and fixtures.
 
 Require the [checks workflow](https://github.com/kongesque/line-cli/blob/main/.github/workflows/cli.yml)
 to pass on the exact candidate commit, including the native Linux Secret Service

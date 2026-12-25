@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 func TestStatusReportsStoragePathFailure(t *testing.T) {

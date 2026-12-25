@@ -13,11 +13,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kongesque/line-cli/internal/session"
-	gen "github.com/kongesque/line-cli/pkg"
-	"github.com/kongesque/line-cli/pkg/e2ee"
-	"github.com/kongesque/line-cli/pkg/line"
-	"github.com/kongesque/line-cli/pkg/ltsm"
+	"github.com/zylen-det/line-tui/internal/session"
+	gen "github.com/zylen-det/line-tui/pkg"
+	"github.com/zylen-det/line-tui/pkg/e2ee"
+	"github.com/zylen-det/line-tui/pkg/line"
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
 
 type claimTransport func(*http.Request) (*http.Response, error)
@@ -57,18 +57,27 @@ func TestFileWireEnvelopeProtectsKeyAndName(t *testing.T) {
 			var outer line.Message
 			requests := 0
 			wire.HTTPClient.Transport = claimTransport(func(r *http.Request) (*http.Response, error) {
-				if !strings.HasSuffix(r.URL.Path, "/sendMessage") {
-					t.Fatal("unexpected API request")
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				method, _, args, err := thrift.ReadMessage(body)
+				if err != nil || method != "sendMessage" {
+					t.Fatalf("unexpected API request: method=%q err=%v", method, err)
 				}
 				requests++
-				var args []json.RawMessage
-				if err := json.NewDecoder(r.Body).Decode(&args); err != nil || len(args) != 2 {
-					t.Fatal("invalid send argument envelope")
+				msg := args.Struct(2)
+				outer = line.Message{
+					RelatedMessageID: msg.Str(21),
+					ContentMetadata:  msg.StringMap(18),
 				}
-				if err := json.Unmarshal(args[1], &outer); err != nil {
-					t.Fatal("invalid serialized message")
+				for _, item := range msg.List(20) {
+					outer.Chunks = append(outer.Chunks, base64.StdEncoding.EncodeToString(thrift.AsBytes(item)))
 				}
-				return claimResponse(r, 200, `{"code":0,"data":{"id":"synthetic-receipt"}}`), nil
+				reply, _ := thrift.WriteMessage("sendMessage", thrift.MessageReply, 0, []thrift.Field{{
+					ID: 0, Type: thrift.TypeStruct, Value: []thrift.Field{{ID: 4, Type: thrift.TypeString, Value: "synthetic-receipt"}},
+				}})
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(reply))}, nil
 			})
 			api := &claimFileAPI{fileAPI: files, wire: wire}
 			crypt := &fileCrypto{fakeCrypto: crypto}
@@ -118,10 +127,7 @@ func (r *realFileCrypto) EncryptMessageRawVersion(chat, from string, own int, pu
 	return r.manager.EncryptMessageRawVersion(chat, from, own, pub, sender, receiver, version, kind, payload)
 }
 func TestEncryptedFileRealRecipientRoundTrip(t *testing.T) {
-	runner, err := gen.GetRunner()
-	if err != nil {
-		t.Fatal("runner initialization failed")
-	}
+	runner := gen.GetGoRunner()
 	senderKey, err := runner.KeyGenerate()
 	if err != nil {
 		t.Fatal("synthetic sender key failed")
@@ -134,10 +140,7 @@ func TestEncryptedFileRealRecipientRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal("synthetic receiver key failed")
 	}
-	manager, err := e2ee.NewManager()
-	if err != nil {
-		t.Fatal("manager initialization failed")
-	}
+	manager := e2ee.NewManager()
 	manager.RegisterUnwrappedKey(11, senderKey)
 	c, f, crypto, _ := setup(t, false)
 	c.state.MID = "u11111111111111111111111111111111"
@@ -164,7 +167,7 @@ func TestEncryptedFileRealRecipientRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal("invalid synthetic public key")
 	}
-	recipient, err := ltsm.NewChannel(receiver.Bytes(), senderPublic)
+	recipient, err := gen.NewChannel(receiver.Bytes(), senderPublic)
 	if err != nil {
 		t.Fatal("recipient channel failed")
 	}

@@ -8,11 +8,11 @@ import (
 	"sort"
 	"time"
 
-	"github.com/kongesque/line-cli/internal/fault"
-	"github.com/kongesque/line-cli/internal/session"
-	gen "github.com/kongesque/line-cli/pkg"
-	"github.com/kongesque/line-cli/pkg/e2ee"
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/internal/fault"
+	"github.com/zylen-det/line-tui/internal/session"
+	gen "github.com/zylen-det/line-tui/pkg"
+	"github.com/zylen-det/line-tui/pkg/e2ee"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 var (

@@ -2,268 +2,65 @@
   <img src="assets/line-tui-logo.svg" alt="line-tui logo" width="160">
 </p>
 
-# LINE CLI: command-line client for personal LINE accounts
+# line-tui
 
-English | [繁體中文（台灣）](README.zh-TW.md) | [日本語](README.ja.md) | [ภาษาไทย](README.th.md)
+Terminal UI client for a personal LINE account, built in pure Go.
 
-**LINE CLI** is an unofficial Go CLI for your personal LINE account. Read chats,
-send messages and files, download attachments, and stream events from your terminal.
-Use interactive prompts or JSON output on **macOS, Linux, and Windows**.
-No bot account or LINE Messaging API setup is required.
+## Features
 
-[![CI](https://github.com/kongesque/line-cli/actions/workflows/cli.yml/badge.svg)](https://github.com/kongesque/line-cli/actions/workflows/cli.yml)
-[![Release](https://img.shields.io/github/v/release/kongesque/line-cli?filter=v*&label=release)](https://github.com/kongesque/line-cli/releases/latest)
-[![Go](https://img.shields.io/github/go-mod/go-version/kongesque/line-cli)](https://github.com/kongesque/line-cli/blob/main/go.mod)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+- **LEGY transport**: Signs in as a secondary Android device over LINE's LEGY protocol (your phone stays signed in).
+- **Letter Sealing E2EE**: End-to-end encryption for messages and files when supported by the chat, with explicit capability checks before HTTPS/TLS fallback.
+- **Inline image preview**: Automatic terminal graphics protocol detection (`Kitty` -> `iTerm2` -> `halfblocks`), configurable via `LINE_TUI_IMAGE_PROTOCOL` (`auto`, `kitty`, `iterm2`, `halfblocks`) and `LINE_TUI_IMAGE_QUALITY` (`efficient`, `balanced`, `high`, `original`).
+- **Album row grouping & large viewer**: Groups consecutive image messages into album rows and opens a large image viewer modal on `o`.
+- **QR and email login**: Supports QR code login and email/password login from the terminal UI.
 
-[Documentation](https://kongesque.github.io/line-cli/) · [Install](#install-line-cli) · [Quick start](#quick-start-send-your-first-line-message) · [Commands](#line-messaging-commands) · [Automation](#automate-line-with-json-and-shell-scripts)
+## Build and run
 
-![LINE CLI: personal LINE messages, files, and automation from the terminal](banner.png)
-
-The README on `main` follows development. For a released version, use the
-README at its tag and `line COMMAND --help`. See the [changelog](CHANGELOG.md).
-
-## Install LINE CLI
-
-### macOS: Homebrew
+Requirements: Go 1.27.5. Linux and Windows support `CGO_ENABLED=0`; macOS requires CGO and Xcode Command Line Tools when using Keychain.
 
 ```sh
-brew install kongesque/tap/line-cli
+./build.sh
+./bin/line-tui --version
+./bin/line-tui
 ```
 
-### macOS and Linux: standalone installer
+Or build and run directly with Go:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/kongesque/line-cli/main/scripts/install-release.sh | sh
+go build -o bin/line-tui ./cmd/line-tui
+./bin/line-tui
 ```
 
-The installer detects your OS and architecture, verifies the release checksum,
-and installs `line` into `~/.local/bin`. Reopen your terminal if prompted to
-apply its `PATH` setup.
-To use it in the current shell, run `export PATH="$HOME/.local/bin:$PATH"`.
-
-**Linux desktop:** on Debian or Ubuntu, install credential storage before login:
+To install into `~/.local/bin` (or a custom directory):
 
 ```sh
-sudo apt install libsecret-tools gnome-keyring
+./install.sh
 ```
 
-Run `line` from a desktop session with the Secret Service keyring running and
-unlocked in the same D-Bus session. On a server or over SSH without a desktop
-keyring, use the headless login below.
+### Flags and environment variables
 
-### Windows: PowerShell
-
-```powershell
-irm https://raw.githubusercontent.com/kongesque/line-cli/main/scripts/install-release.ps1 | iex
+```text
+--version           Print version and exit
+--storage string    Session storage backend: file (default) or keychain
 ```
 
-The installer verifies the checksum, installs `line.exe` into
-`%LOCALAPPDATA%\line-cli\bin`, and adds that folder to your user `PATH`.
-Open a new PowerShell window afterwards so `line` is found. Windows needs no
-additional keyring package.
+Environment variables:
 
-You can also [download a release](https://github.com/kongesque/line-cli/releases/latest)
-or [build from source](#build-and-contribute). Release binaries are unsigned and
-not notarized.
+- `LINE_TUI_STATE`: Override the default session file path.
+- `LINE_TUI_IMAGE_PROTOCOL`: `auto` (default), `kitty`, `iterm2`, or `halfblocks`.
+- `LINE_TUI_IMAGE_QUALITY`: `efficient`, `balanced` (default), `high`, or `original`.
 
-If Windows reports "An Application Control policy has blocked this file", Smart
-App Control is rejecting the unsigned `line.exe`. Turn it off (this is permanent
-for that Windows install) or [build from source](#build-and-contribute).
+## Login and session storage
 
-Check your installation:
+By default (`--storage=file`), `line-tui` persists session state in a private `0600` JSON file inside a `0700` directory without contacting D-Bus, Secret Service, or systemd:
 
-```sh
-line version
-```
+- `$LINE_TUI_STATE` if set
+- otherwise `$XDG_STATE_HOME/line-tui/session.json`
+- otherwise `~/.local/state/line-tui/session.json`
 
-## Quick start: send your first LINE message
+OS keychain storage is opt-in via `--storage=keychain`. There is no silent fallback between storage backends.
 
-> [!IMPORTANT]
-> LINE sees LINE CLI as an extra Android device. Signing in may sign out another
-> LINE login of the same type; your phone stays signed in. LINE CLI saves one
-> account per operating-system user.
->
-> **Upgrading from v0.8.0 or earlier?** Your saved session keeps working until
-> LINE shuts down LINE for Chrome on 2027-01-26. Run `line logout`, then
-> `line login`, to switch before then. See
-> [LINE's notice](https://help.line.me/line/smartphone?contentId=200001456) and
-> [issue #46](https://github.com/kongesque/line-cli/issues/46).
+## Attribution and license
 
-### 1. Sign in with LINE on your phone
-
-```sh
-line login
-```
-
-Scan the terminal QR code with LINE's scanner on your phone, approve the login,
-and enter the displayed PIN if asked. Wait for **Session saved securely**.
-QR login finishes only when LINE returns Letter Sealing keys. Otherwise, no
-session is saved.
-
-If your LINE account has an email address and password configured, you can use
-this instead, including when QR login fails:
-
-```sh
-line login --email you@example.com
-```
-
-Enter your password at the private prompt and complete phone verification if
-asked. Your password is never saved.
-
-<details>
-<summary>Linux server or SSH: log in without a desktop keyring</summary>
-
-Use your regular Unix account and an interactive terminal (`ssh -t user@host`
-when connecting remotely). Headless storage requires `/usr/bin/systemd-creds`
-from systemd 256–259 and a working user credential broker.
-
-```sh
-line login --headless
-```
-
-For email/password login, use `line login --headless --email you@example.com`
-instead. Accept **Host key; no TPM** when prompted: this storage does not protect
-against a complete disk copy or provide TPM protection. Initial enrollment still
-requires terminal interaction and phone approval.
-
-Wait for **Session saved securely**, then run `line auth status --check`.
-Continue with the commands below as the same Unix user, without `--headless`.
-
-</details>
-
-### 2. Browse your chats and send a message
-
-```sh
-line whoami     # Confirm your account
-line chats      # List conversations
-line messages   # Choose a chat and read recent messages
-line send       # Choose a recipient and enter your message
-```
-
-The CLI prompts for missing details in an interactive terminal. Use Ctrl-C to
-cancel, or pass a chat name directly as shown below.
-
-A successful send prints `Sent to … · end-to-end encrypted` or
-`Sent to … · transport encrypted (no E2EE)`.
-
-## LINE messaging commands
-
-| What you want to do | Command |
-| --- | --- |
-| Find friends | `line contacts --search "Alice"` |
-| Read recent messages | `line messages "Alice" --limit 20` |
-| Send a text message | `line send "Alice" --text "Hello!"` |
-| Send a file | `line send "Alice" --file ./report.pdf` |
-| Download photos, video, audio, or files | `line download` |
-| See chats with unread messages | `line chats --unread` |
-| Mark a chat as read | `line read "Alice"` |
-| Accept or reject group invitations | `line invites` |
-| Stream live events | `line watch` |
-| Check your setup | `line doctor` |
-
-Replace `Alice` with a full chat ID or a complete chat name that matches only
-one chat (case-insensitive). In a terminal, a partial or shared name opens a
-chooser; in scripts, use the full ID from `line chats --search "Alice" --show-ids`.
-Reading never sends read receipts; only `line read` does.
-Run `line help COMMAND` for options; the [documentation](https://kongesque.github.io/line-cli/guides/)
-covers replies, reactions, pagination, and
-[shell completion](https://kongesque.github.io/line-cli/reference/completion/).
-
-## Automate LINE with JSON and shell scripts
-
-Add `--json` for structured output on stdout; diagnostics go to stderr.
-`--json` and `--stdin` disable prompts, so supply all required arguments.
-Use full chat IDs in scripts because names can change.
-
-```sh
-line chats --search "Family" --json
-line messages CHAT_ID --limit 20 --json
-line send CHAT_ID --stdin --json < message.txt
-line watch --json > events.ndjson
-```
-
-Get `CHAT_ID` from `line chats --json`. Watch output is NDJSON; consumers should
-deduplicate by revision. See the [JSON reference](docs/JSON.md) for fields and errors.
-
-Remote changes are attempted once. If a send or other action loses its response,
-check LINE before repeating it. To let a script or agent read without changing
-anything, put `--read-only` before the command or set `LINE_CLI_READ_ONLY=1`:
-
-```sh
-LINE_CLI_READ_ONLY=1 line messages CHAT_ID --json
-```
-
-Read-only mode refuses sends, read receipts, reactions, unsend, invitation
-changes, contact blocking, login, logout, migration, and update installs before
-contacting LINE.
-See [read-only mode](https://kongesque.github.io/line-cli/guides/scripts/#read-only-mode).
-
-## Letter Sealing encryption and session security
-
-LINE CLI uses Letter Sealing, LINE's end-to-end encryption, for supported chats
-and message types. HTTPS/TLS protects messages in transit, including when LINE
-explicitly reports that Letter Sealing is unavailable. Letter Sealing also keeps
-message content private from LINE's servers. Use `--require-e2ee` if you need
-end-to-end encryption for every send.
-
-See [sending and encryption](https://kongesque.github.io/line-cli/guides/send/) and
-[session storage](https://kongesque.github.io/line-cli/guides/account/#storage-and-sign-out).
-`line-tui` defaults to a `0600` file-backed session (`~/.local/state/line-tui/session.json`, browser-profile-level security); pass `--storage=keychain` for OS keyring storage.
-In `line-tui`, set `LINE_TUI_IMAGE_PROTOCOL=auto|kitty|iterm2|halfblocks` (default `auto`: Kitty -> iTerm2 -> half-blocks) and `LINE_TUI_IMAGE_QUALITY=efficient|balanced|high|original` (default `balanced`) to control inline image rendering. Press `o` on a selected image to open the centered image viewer (`←`/`h` and `→`/`l` navigate, `v` downloads, `Esc`/`q` closes).
-
-## Limitations
-
-- Letter Sealing coverage depends on the chat and content type. If LINE
-  explicitly reports no support, messages use HTTPS/TLS transport encryption. See
-  [LINE's Encryption Report 2025](https://www.lycorp.co.jp/en/privacy-security/security/transparency/encryption-report/2025/).
-- History contains up to 100 messages per page. Use `--page --json` and its cursor
-  for older available history; full history is not guaranteed. Reading never
-  sends read receipts; use `line read`. Some older encrypted messages may be
-  unavailable.
-- File sending and media downloads are limited to 20 MiB. `--file` preserves
-  original bytes and appears as an ordinary file. Encrypted native image sending
-  is disabled; non-E2EE images require explicit LINE capability. Native
-  audio/video and sticker sends are unsupported. External media URL downloads
-  enforce public-network SSRF and size limits without sending LINE credentials.
-- LINE CLI uses LINE's unofficial client protocol (LEGY, or LINE for Chrome
-  until 2027-01-26). Server changes can affect compatibility, and some protocol
-  paths need broader live validation.
-
-## Update LINE CLI
-
-Stop running commands and watchers before upgrading; concurrent old and new
-versions are unsupported.
-
-```sh
-line update --check   # Check the latest release without installing
-line update           # Update where supported, or show upgrade instructions
-```
-
-Homebrew users should run `brew upgrade line-cli`. See the
-[update guide](https://kongesque.github.io/line-cli/guides/update/) for supported installation
-methods.
-
-## Documentation and help
-
-Read the [documentation](https://kongesque.github.io/line-cli/) or browse the
-[documentation index](docs/README.md).
-Report bugs and request features through [GitHub Issues](https://github.com/kongesque/line-cli/issues).
-Include the output of `line doctor` (it contains no tokens, keys, IDs, names, or
-messages), the command, and a redacted error. Omit passwords, tokens, QR login
-values, and private messages.
-
-## Build and contribute
-
-Source builds require **Go 1.27.5**; macOS also needs Xcode Command Line Tools
-and CGO. See [build from source](https://kongesque.github.io/line-cli/reference/build/) and
-[contributing](CONTRIBUTING.md) for setup and development checks.
-
-## License and provenance
-
-LINE CLI is not affiliated with or endorsed by LINE. It is derived from
-[beeper/line](https://github.com/beeper/line); shared protocol and crypto code
-retain their upstream copyright and provenance. The Matrix connector and Beeper
-deployment stack are not part of this project.
-
-Distributed under the [MIT License](LICENSE).
+`line-tui` is licensed under the [MIT License](LICENSE).
+The LINE protocol, session, messaging, and Letter Sealing backend source is derived from [`kongesque/line-cli`](https://github.com/kongesque/line-cli) under the MIT License.

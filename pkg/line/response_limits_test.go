@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -13,6 +12,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
 
 func TestResponseBoundariesAndClose(t *testing.T) {
@@ -115,52 +116,6 @@ func TestRPCAndDownloadBudgets(t *testing.T) {
 	}
 }
 
-func TestSSELineAndAggregateBudgets(t *testing.T) {
-	old := sseHTTPClient
-	t.Cleanup(func() { sseHTTPClient = old })
-	for _, tc := range []struct {
-		name, body string
-		want       int
-		oversize   bool
-	}{
-		{"exact-line", "data: " + strings.Repeat("x", maxSSELineBytes-7) + "\n\n", 1, false},
-		{"exact-event", strings.Repeat("data: "+strings.Repeat("x", maxSSELineBytes-7)+"\n", 4) + "\n", 1, false},
-		{"long-event", strings.Repeat("data: "+strings.Repeat("x", maxSSELineBytes-7)+"\n", 4) + "data: x\n\n", 0, true},
-		{"long-line", "data: " + strings.Repeat("x", maxSSELineBytes) + "\n\n", 0, true},
-		{"unterminated", strings.Repeat("x", maxSSELineBytes+1), 0, true},
-		{"multiline", strings.Repeat("data: "+strings.Repeat("x", 1024)+"\n", 4096) + "\n", 0, true},
-		{"comments", strings.Repeat(": comment\n", maxSSEEventLines+1) + "\n", 0, true},
-		{"names", strings.Repeat("event: name\n", maxSSEEventLines+1) + "\n", 0, true},
-		{"exact-count", strings.Repeat("data: x\n", maxSSEEventLines) + "\n", 1, false},
-		{"reset", strings.Repeat("data: x\n\n", maxSSEEventLines+1), maxSSEEventLines + 1, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			closed := false
-			sseHTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				return &http.Response{StatusCode: 200, Body: &policyBody{Reader: strings.NewReader(tc.body), closed: &closed}}, nil
-			})}
-			emitted := 0
-			err := NewClient("synthetic").ListenSSE(context.Background(), 0, func(event, _ string) {
-				if event != SSEEventOpen {
-					emitted++
-				}
-			})
-			if errors.Is(err, ErrResponseTooLarge) != tc.oversize || emitted != tc.want || !closed {
-				t.Fatal("SSE exceeded budget or emitted partial event", err, emitted)
-			}
-		})
-	}
-	// A fresh connection after a failed oversized stream still delivers normally.
-	sseHTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		return auditResponse(req, 200, strings.NewReader("data: recovered\n\n")), nil
-	})}
-	delivered := ""
-	_ = NewClient("synthetic").ListenSSE(context.Background(), 0, func(_, data string) { delivered = data })
-	if delivered != "recovered" {
-		t.Fatal("reconnect lost valid event")
-	}
-}
-
 func FuzzBoundedResponse(f *testing.F) {
 	f.Add([]byte("synthetic"), uint16(4))
 	f.Add([]byte{}, uint16(0))
@@ -198,18 +153,27 @@ func FuzzSSELine(f *testing.F) {
 func TestRPCBudgetAcceptsLargeSyntheticHistory(t *testing.T) {
 	// 100 messages, each with 10,000 four-byte runes, exceed normal CLI UTF-16
 	// text limits but still fit comfortably alongside envelopes and key metadata.
-	messages := make([]map[string]string, 100)
-	for i := range messages {
-		messages[i] = map[string]string{"id": "123", "text": strings.Repeat("😀", 10000)}
+	items := make([]any, 100)
+	text := strings.Repeat("😀", 10000)
+	for i := range items {
+		items[i] = []thrift.Field{
+			{ID: 4, Type: thrift.TypeString, Value: "123"},
+			{ID: 10, Type: thrift.TypeString, Value: text},
+		}
 	}
-	body, _ := json.Marshal(map[string]any{"code": 0, "data": messages})
+	reply, err := thrift.WriteMessage("getRecentMessagesV2", thrift.MessageReply, 0, []thrift.Field{{
+		ID: 0, Type: thrift.TypeList, Value: thrift.List{ElemType: thrift.TypeStruct, Items: items},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	c := NewClient("synthetic")
 	c.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		return auditResponse(req, 200, bytes.NewReader(body)), nil
+		return auditResponse(req, 200, bytes.NewReader(reply)), nil
 	})
 	got, err := c.callRPCContext(context.Background(), "TalkService", "getRecentMessagesV2")
-	if err != nil || !bytes.Equal(got, body) {
-		t.Fatal("valid history rejected by response budget")
+	if err != nil || len(got) == 0 {
+		t.Fatalf("valid history rejected by response budget: %v", err)
 	}
 }
 func TestErrorBodyBudget(t *testing.T) {

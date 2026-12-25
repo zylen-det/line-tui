@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kongesque/line-cli/internal/fault"
-	"github.com/kongesque/line-cli/internal/session"
-	"github.com/kongesque/line-cli/pkg/line"
-	"github.com/kongesque/line-cli/pkg/thrift"
+	"github.com/zylen-det/line-tui/internal/fault"
+	"github.com/zylen-det/line-tui/internal/session"
+	"github.com/zylen-det/line-tui/pkg/line"
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
 
 // TestLiveSecuritySend sends a synthetic text and file (or only the file when

@@ -12,23 +12,23 @@ repos:
     rev: v1.0.0-rc.4
     hooks:
       - id: go-imports
-        exclude: "(pb\\.go$|^pkg/ltsm/)"
+        exclude: "pb\\.go$"
         args:
           - "-local"
-          - "github.com/kongesque/line-cli"
+          - "github.com/zylen-det/line-tui"
           - "-w"
 
   - repo: local
     hooks:
       - id: go-vet
         name: go vet
-        entry: bash -c 'go vet $(go list ./... | grep -v /ltsm)'
+        entry: go vet ./...
         language: system
         pass_filenames: false
         types: [go]
       - id: go-staticcheck
         name: staticcheck
-        entry: bash -c 'staticcheck $(go list ./... | grep -v /ltsm)'
+        entry: staticcheck ./...
         language: system
         pass_filenames: false
         types: [go]

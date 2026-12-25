@@ -1,12 +1,12 @@
-# LINE CLI contributor guidance
+# line-tui contributor guidance
 
 ## Project
 
-A standalone Go CLI for a personal LINE account. New sign-ins use LEGY as a
-secondary Android device, which may sign out another session of that kind.
-`--transport chrome` signs in as a LINE Chrome Extension client until LINE ends
-that service on 2027-01-26; saved sessions keep their transport.
-This repository contains no Matrix connector or homeserver integration.
+A standalone Go terminal UI client for a personal LINE account. New sign-ins use
+LEGY as a secondary Android device, which may sign out another session of that
+kind. The backend source is derived from `kongesque/line-cli` and maintained in
+this repository as a single project. This repository contains no Matrix connector
+or homeserver integration.
 
 ## Build and checks
 
@@ -15,48 +15,43 @@ Linux and Windows support `CGO_ENABLED=0`. No libolm or ffmpeg is required.
 
 ```sh
 ./build.sh
-./bin/line help
-go test -race ./internal/... ./cmd/line ./pkg/line/... ./pkg/e2ee ./pkg/thrift
-goimports -local "github.com/kongesque/line-cli" -w internal cmd/line pkg/line pkg/e2ee pkg/thrift pkg/runner.go pkg/runner_go.go
-go vet ./internal/... ./cmd/line ./pkg/line ./pkg/e2ee ./pkg/thrift ./pkg
-staticcheck ./internal/... ./cmd/line ./pkg/line ./pkg/e2ee ./pkg/thrift ./pkg
+./bin/line-tui --version
+go build ./...
+go test -race ./...
+go vet ./...
 ```
 
-The runner and LTSM regression suites can be run separately with
-`go test ./pkg ./pkg/ltsm`; some crypto stress tests are slow. Exclude generated
-`pkg/ltsm` from vet/staticcheck. Do not edit `pkg/ltsm/wbc_generated.go` or its
-embedded `data/` files.
+If `goimports` and `staticcheck` are installed:
+
+```sh
+goimports -local "github.com/zylen-det/line-tui" -w internal cmd/line-tui pkg
+staticcheck ./...
+```
 
 See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#test-suites) for test tiers, shared
-fixtures, platform integration requirements, and CI coverage.
+fixtures, and platform integration requirements.
 
 ## Package layout
 
-- `cmd/line`: executable, terminal handling, and exit status.
-- `internal/cli`: argument parsing, chat selection, readable/JSON output.
-- `internal/session`: login, credential storage, process locks, token refresh,
-  saved keys, and persistent request sequences.
-- `internal/messaging`: history/decryption, sends/replies, generic files,
-  reactions, unsend, and peer/group key negotiation.
+- `cmd/line-tui`: executable entrypoint, flags, signal handling, and storage selection.
+- `internal/tui`: Bubble Tea TUI, layout, inline image rendering (Kitty/iTerm2/halfblocks), album grouping, and modals.
+- `internal/backend`: adapter seam (`Service` / `LineService`) and local history store between the TUI and LINE core.
+- `internal/session`: login, credential storage (`FileStore` default, opt-in `KeychainStore`), process locks, token refresh, saved keys, and persistent request sequences.
+- `internal/messaging`: history/decryption, sends/replies, generic files, reactions, unsend, and peer/group key negotiation.
 - `internal/events`: SSE, reconnect, deduplication, and revision checkpoints.
-- `pkg/line`: LINE HTTP/Thrift APIs, OBS transfers, and SSE transport, over the
-  LINE for Chrome gateway or LEGY.
+- `internal/fault`: structured error classification and redaction.
+- `pkg/line`: LINE HTTP/Thrift APIs, OBS transfers, and event sync over LEGY.
 - `pkg/thrift`: bounded compact-Thrift codec for LEGY.
 - `pkg/e2ee`: Letter Sealing manager.
-- `pkg/runner.go` and `pkg/ltsm`: shared signing/crypto runtime;
-  `pkg/runner_go.go` is the pure-Go runtime for LEGY sessions.
-- `site`: documentation website (separate Go module). Content is generated from
-  `docs/` by `site/cmd/docsync`; never edit `site/content` or `site/data`. Check
-  with `cd site && go test ./... && STRICT=1 ./build.sh` (see site/README.md).
+- `pkg/crypto.go` and `pkg/runner_go.go`: pure-Go Letter Sealing primitives and runtime for LEGY sessions.
 
 ## Behavior and validation
 
 Prefer Letter Sealing whenever supported. When LINE explicitly reports no E2EE
-support, CLI sends proceed over HTTPS/TLS without encryption confirmation and
-report the mode in the receipt (`encrypted: false` in JSON). `--require-e2ee`
-blocks non-E2EE delivery. Scripts, JSON output/errors, and `--stdin` never prompt.
-Preserve explicit capability checks before plaintext fallback. Missing or malformed
-keys and transport failures must not silently downgrade encryption.
+support, sends proceed over HTTPS/TLS without encryption confirmation and report
+non-E2EE status. Preserve explicit capability checks before plaintext fallback.
+Missing or malformed keys and transport failures must not silently downgrade
+encryption.
 Only an explicit send may register a group key, and it needs complete membership.
 Remote mutations are attempted once with a persisted request sequence; reads can
 recover authentication and retry. Never add automatic mutation retries.
@@ -68,7 +63,7 @@ and actions. Do not print credentials, encrypted chunks, or raw server bodies.
 
 Keep upstream copyright/license notices and protocol provenance. Consult the
 repo-local LINE implementation skill when new behavior needs protocol evidence.
-CLI usage and validation notes are in docs/CLI.md. PLAN.md is local and Git-ignored.
+PLAN.md is local and Git-ignored.
 
 ## Testing
 

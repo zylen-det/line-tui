@@ -51,26 +51,17 @@ package line
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
-
-	gen "github.com/kongesque/line-cli/pkg"
 )
 
 const (
-	qrGatewayBase             = "https://line-chrome-gw.line-apps.com"
-	qrLoginServiceRoot        = "talk/thrift/LoginQrCode/SecondaryQrCodeLoginService"
-	qrPermitNoticeServiceRoot = "talk/thrift/LoginQrCode/SecondaryQrCodeLoginPermitNoticeService"
-
 	gatewayResponseHTTPError = 10052
 	qrPinLongPollWait        = 110 * time.Second
 	qrRetryInitialDelay      = time.Second
@@ -217,88 +208,14 @@ type qrSessionRequest struct {
 	AuthSessionID string `json:"authSessionId"`
 }
 
-type qrCertificateRequest struct {
-	AuthSessionID string `json:"authSessionId"`
-	Certificate   string `json:"certificate"`
-}
-
-type qrCompleteRequest struct {
-	SystemName          string `json:"systemName"`
-	ModelName           string `json:"modelName"`
-	AutoLoginIsRequired bool   `json:"autoLoginIsRequired"`
-	AuthSessionID       string `json:"authSessionId"`
-}
-
-type qrCodeResponse struct {
-	CallbackURL         string `json:"callbackUrl"`
-	LongPollIntervalSec int    `json:"longPollingIntervalSec"`
-	LongPollMaxCount    int    `json:"longPollingMaxCount"`
-}
-
-type qrPinResponse struct {
-	PinCode string `json:"pinCode"`
-}
-
-// qrMetaData describes QR Letter Sealing metadata. Missing keys or unknown
-// error codes never imply that Letter Sealing is disabled.
-type qrMetaData struct {
-	ErrorCode         qrMetadataCode `json:"errorCode"`
-	KeyID             string         `json:"keyId"`
-	PublicKey         string         `json:"publicKey"`
-	EncryptedKeyChain string         `json:"encryptedKeyChain"`
-	E2EEVersion       string         `json:"e2eeVersion"`
-}
-
-// A missing code is accepted by Chrome; explicit empty/null codes are not.
-type qrMetadataCode struct {
-	present bool
-	value   string
-}
-
-func (c *qrMetadataCode) UnmarshalJSON(data []byte) error {
-	c.present = true
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		return errors.New("invalid QR metadata code")
-	}
-	return json.Unmarshal(data, &c.value)
-}
-
-type qrLoginV2Response struct {
-	Certificate        string              `json:"certificate"`
-	Mid                string              `json:"mid"`
-	MetaData           *qrMetaData         `json:"metaData"`
-	TokenV3IssueResult *TokenV3IssueResult `json:"tokenV3IssueResult"`
-}
-
 // BeginQRLogin creates one fresh server session and retrieves its challenge.
 // It does not create the login curve key or regenerate expired challenges.
 func (c *Client) BeginQRLogin(ctx context.Context) (*QRChallenge, error) {
-	if c.legy() {
-		return c.legyBeginQRLogin(ctx)
-	}
-	var session qrSessionRequest
-	if err := c.qrCall(ctx, qrLoginServiceRoot, "createSession", struct{}{}, "", 0, &session); err != nil {
-		return nil, err
-	}
-	if session.AuthSessionID == "" {
-		return nil, errors.New("QR createSession returned no session ID")
-	}
-	var qr qrCodeResponse
-	if err := c.qrCall(ctx, qrLoginServiceRoot, "createQrCode", session, "", 0, &qr); err != nil {
-		return nil, err
-	}
-	u, err := url.Parse(qr.CallbackURL)
-	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
-		return nil, errors.New("QR createQrCode returned an invalid callback URL")
-	}
-	if err := validateQRPollParams(qr.LongPollIntervalSec, qr.LongPollMaxCount); err != nil {
-		return nil, err
-	}
-	return &QRChallenge{session.AuthSessionID, qr.CallbackURL, qr.LongPollIntervalSec, qr.LongPollMaxCount}, nil
+	return c.legyBeginQRLogin(ctx)
 }
 
 // WaitForQRScan repeats only recognized wrapped-410 scan polls, on the same
-// session, with Chrome's bounded backoff. Other failures never signal expiry.
+// session, with bounded backoff. Other failures never signal expiry.
 func (c *Client) WaitForQRScan(ctx context.Context, challenge *QRChallenge) error {
 	return c.waitForQRScan(ctx, challenge, qrSleep)
 }
@@ -311,45 +228,15 @@ func (c *Client) waitForQRScan(ctx context.Context, challenge *QRChallenge, slee
 	if err := validateQRPollParams(challenge.LongPollIntervalSec, challenge.LongPollMaxCount); err != nil {
 		return err
 	}
-	if c.legy() {
-		return c.legyWaitForQRScan(ctx, challenge, sleep)
-	}
-	// Bounds were checked before duration conversion, avoiding overflow.
-	wait := time.Duration(challenge.LongPollIntervalSec) * time.Second
-	delay := qrRetryInitialDelay
-	for attempt := 0; attempt < challenge.LongPollMaxCount; attempt++ {
-		err := c.qrCall(ctx, qrPermitNoticeServiceRoot, "checkQrCodeVerified", qrSessionRequest{challenge.AuthSessionID}, challenge.AuthSessionID, wait, nil)
-		if err == nil || !isQRWrappedExpiry(err) {
-			return err
-		}
-		if attempt+1 == challenge.LongPollMaxCount {
-			return ErrQRCodeExpired
-		}
-		if err := sleep(ctx, delay); err != nil {
-			return err
-		}
-		delay = min(delay*2, qrRetryMaxDelay)
-	}
-	return ErrQRCodeExpired
+	return c.legyWaitForQRScan(ctx, challenge, sleep)
 }
 
-// VerifyQRCertificate submits even an empty certificate, as Chrome does on a
-// first login. The empty-certificate tuple below was reported by the user from
-// the CLI's numeric-only diagnostic on 2026-09-27 after scan/phone approval.
-// It is not a general meaning assigned to service code 2, nor evidence about
-// invalid saved certificates. Chrome's static flow supplies the PIN next step.
+// VerifyQRCertificate submits even an empty certificate on a first login.
 func (c *Client) VerifyQRCertificate(ctx context.Context, sessionID, certificate string) error {
 	if sessionID == "" {
 		return errors.New("QR certificate verification requires a session ID")
 	}
-	var err error
-	if c.legy() {
-		// LEGY reports SecondaryQrCodeException code 2 (VERIFICATION_FAILED),
-		// the same tuple as the gateway evidence below.
-		err = c.legyVerifyQRCertificate(ctx, sessionID, certificate)
-	} else {
-		err = c.qrCall(ctx, qrLoginServiceRoot, "verifyCertificate", qrCertificateRequest{sessionID, certificate}, "", 0, nil)
-	}
+	err := c.legyVerifyQRCertificate(ctx, sessionID, certificate)
 	var response *QRServiceError
 	if certificate == "" && errors.As(err, &response) && response.Method == "verifyCertificate" &&
 		response.HTTPStatus == http.StatusBadRequest && response.Code == 10051 &&
@@ -364,17 +251,7 @@ func (c *Client) CreateQRPin(ctx context.Context, sessionID string) (string, err
 	if sessionID == "" {
 		return "", errors.New("QR PIN creation requires a session ID")
 	}
-	if c.legy() {
-		return c.legyCreateQRPin(ctx, sessionID)
-	}
-	var pin qrPinResponse
-	if err := c.qrCall(ctx, qrLoginServiceRoot, "createPinCode", qrSessionRequest{sessionID}, "", 0, &pin); err != nil {
-		return "", err
-	}
-	if pin.PinCode == "" {
-		return "", errors.New("QR createPinCode returned no PIN")
-	}
-	return pin.PinCode, nil
+	return c.legyCreateQRPin(ctx, sessionID)
 }
 
 // WaitForQRPin makes one 110-second permit-notice poll. PIN timeout must never
@@ -383,186 +260,17 @@ func (c *Client) WaitForQRPin(ctx context.Context, sessionID string) error {
 	if sessionID == "" {
 		return errors.New("QR PIN approval requires a session ID")
 	}
-	if c.legy() {
-		return c.legyWaitForQRPin(ctx, sessionID)
-	}
-	err := c.qrCall(ctx, qrPermitNoticeServiceRoot, "checkPinCodeVerified", qrSessionRequest{sessionID}, sessionID, qrPinLongPollWait, nil)
-	if isQRWrappedExpiry(err) {
-		return ErrQRPinTimeout
-	}
-	return err
+	return c.legyWaitForQRPin(ctx, sessionID)
 }
 
 // CompleteQRLogin attempts final authentication once per invocation. It does
 // not mutate Client.AccessToken or save a session. Orchestration must validate
 // the profile, refresh data and exported keys before saving the result.
 func (c *Client) CompleteQRLogin(ctx context.Context, sessionID string) (*LoginResult, error) {
-	approved := false
-	fail := func(dispatched bool, err error) (*LoginResult, error) {
-		return nil, &QRCompleteError{Dispatched: dispatched, Approved: approved, err: err}
-	}
 	if sessionID == "" {
-		return fail(false, errors.New("QR final login requires a session ID"))
+		return nil, &QRCompleteError{Dispatched: false, Approved: false, err: errors.New("QR final login requires a session ID")}
 	}
-	if c.legy() {
-		return c.legyCompleteQRLogin(ctx, sessionID)
-	}
-	args := qrCompleteRequest{"CHROMEOS", "CHROME", false, sessionID}
-	body, dispatched, err := c.qrRequest(ctx, qrLoginServiceRoot, "qrCodeLoginV2", args, "", 0)
-	if err != nil {
-		return fail(dispatched, err)
-	}
-	var completion qrLoginV2Response
-	if err := parseQREnvelope("qrCodeLoginV2", http.StatusOK, body, &completion); err != nil {
-		return fail(dispatched, err)
-	}
-	if completion.TokenV3IssueResult == nil || completion.TokenV3IssueResult.AccessToken == "" {
-		return fail(dispatched, errors.New("QR final login returned no access token"))
-	}
-	approved = true
-	metadata := completion.MetaData
-	if metadata == nil || (metadata.ErrorCode.present && metadata.ErrorCode.value != "SUCCESS") {
-		return fail(dispatched, newQRMetadataError(body))
-	}
-	publicKey, pubErr := base64.StdEncoding.DecodeString(metadata.PublicKey)
-	keyChain, chainErr := base64.StdEncoding.DecodeString(metadata.EncryptedKeyChain)
-	// Existing LoginUnwrapKeyChain also accepts a prefixed public key and
-	// normalizes its trailing 32 bytes; preserve that behavior here.
-	if pubErr != nil || len(publicKey) < 32 || chainErr != nil || len(keyChain) == 0 || metadata.KeyID == "" {
-		return fail(dispatched, newQRMetadataError(body))
-	}
-	return &LoginResult{
-		Certificate: completion.Certificate, Mid: completion.Mid,
-		TokenV3IssueResult: completion.TokenV3IssueResult,
-		AuthToken:          completion.TokenV3IssueResult.AccessToken,
-		EncryptedKeyChain:  metadata.EncryptedKeyChain, E2EEPublicKey: metadata.PublicKey,
-		E2EEVersion: metadata.E2EEVersion, E2EEKeyID: metadata.KeyID,
-	}, nil
-}
-
-// newQRMetadataError rereads a body parseQREnvelope already accepted, because
-// typed decoding cannot tell absent, null, and empty fields apart. Unlike that
-// decoding, metaData field names must match exactly; others count as unrecognized.
-func newQRMetadataError(body []byte) *QRMetadataError {
-	var envelope struct {
-		Data struct {
-			MetaData json.RawMessage `json:"metaData"`
-		} `json:"data"`
-	}
-	_ = json.Unmarshal(body, &envelope)
-	// Absent or null metaData leaves no fields, so each one reports absent.
-	var fields map[string]json.RawMessage
-	_ = json.Unmarshal(envelope.Data.MetaData, &fields)
-	errorCode := "other"
-	if raw, ok := fields["errorCode"]; !ok {
-		errorCode = "absent"
-	} else if string(raw) == `"SUCCESS"` {
-		errorCode = "SUCCESS"
-	}
-	other := len(fields)
-	for _, name := range []string{"errorCode", "keyId", "publicKey", "encryptedKeyChain", "e2eeVersion"} {
-		if _, ok := fields[name]; ok {
-			other--
-		}
-	}
-	return &QRMetadataError{
-		MetaData:          qrWireState(envelope.Data.MetaData),
-		ErrorCode:         errorCode,
-		KeyID:             qrWireState(fields["keyId"]),
-		PublicKey:         qrWireState(fields["publicKey"]),
-		EncryptedKeyChain: qrWireState(fields["encryptedKeyChain"]),
-		E2EEVersion:       qrWireState(fields["e2eeVersion"]),
-		OtherFields:       other,
-	}
-}
-
-func qrWireState(raw json.RawMessage) string {
-	switch {
-	case raw == nil:
-		return "absent"
-	case string(raw) == "null":
-		return "null"
-	case string(raw) == `""`:
-		return "empty"
-	}
-	return "present"
-}
-
-func (c *Client) qrCall(ctx context.Context, serviceRoot, method string, arg any, sessionID string, wait time.Duration, out any) error {
-	body, _, err := c.qrRequest(ctx, serviceRoot, method, arg, sessionID, wait)
-	if err != nil {
-		return err
-	}
-	return parseQREnvelope(method, http.StatusOK, body, out)
-}
-
-// qrRequest returns whether dispatch may have occurred. All messages are local
-// constants; transport/reader errors can contain credentials and are discarded
-// except for cancellation/deadline identity. The gateway host is fixed and tests
-// inject Client.HTTPClient.Transport instead of a production URL override.
-func (c *Client) qrRequest(ctx context.Context, serviceRoot, method string, arg any, sessionID string, wait time.Duration) ([]byte, bool, error) {
-	if ctx == nil {
-		return nil, false, errors.New("QR request requires a context")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-	path := "/api/" + serviceRoot + "/" + method
-	bodyBytes, err := json.Marshal([]any{arg})
-	if err != nil {
-		return nil, false, errors.New("could not encode QR request")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, qrGatewayBase+path, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, false, errors.New("could not construct QR request")
-	}
-	// Never make these POSTs replayable, even if a transport retries requests.
-	req.GetBody = nil
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-chrome-version", ExtensionVersion)
-	req.Header.Set("x-line-application", lineApplicationHeader)
-	req.Header.Set("x-lal", "en_US")
-	if sessionID != "" {
-		req.Header.Set("X-Line-Session-ID", sessionID)
-	}
-	if wait > 0 {
-		req.Header.Set("X-LST", strconv.FormatInt(wait.Milliseconds(), 10))
-	}
-	if c.AccessToken != "" {
-		req.Header.Set("x-line-access", c.AccessToken)
-		req.Header.Set("Cookie", "lct="+c.AccessToken)
-	}
-	runner, err := gen.GetRunner()
-	if err != nil {
-		return nil, false, errors.New("could not initialize QR request signer")
-	}
-	signature, err := runner.GetSignature(path, string(bodyBytes), c.AccessToken)
-	if err != nil {
-		return nil, false, errors.New("could not sign QR request")
-	}
-	req.Header.Set("x-hmac", signature)
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-	resp, err := doLINERequest(c.qrHTTPClient(wait), req)
-	if err != nil {
-		return nil, true, qrIOError(ctx, err)
-	}
-	body, err := readResponseBody(resp, qrMaxBodyBytes)
-	if err != nil {
-		return nil, true, qrIOError(ctx, err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		// Gateway failures may use non-200 outer statuses. Only the validated
-		// gateway envelope carries a protocol classification, never status alone.
-		var serviceErr *QRServiceError
-		if err := parseQREnvelope(method, resp.StatusCode, body, nil); errors.As(err, &serviceErr) {
-			return nil, true, serviceErr
-		}
-		return nil, true, &QRServiceError{Method: method, HTTPStatus: resp.StatusCode}
-	}
-	return body, true, nil
+	return c.legyCompleteQRLogin(ctx, sessionID)
 }
 
 func qrIOError(ctx context.Context, err error) error {

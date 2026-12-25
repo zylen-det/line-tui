@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kongesque/line-cli/pkg/thrift"
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
 
 // legyRoundTrip answers one LEGY call. It checks the transport identity and
@@ -555,14 +555,6 @@ func TestLEGYRecordsNextAccessHeaderPresenceOnly(t *testing.T) {
 	}
 	if c.AccessToken != "synthetic-token" {
 		t.Fatal("x-line-next-access replaced the access token")
-	}
-}
-
-func TestParseTransportRejectsBlank(t *testing.T) {
-	for _, name := range []string{"", "  "} {
-		if _, err := ParseTransport(name); err == nil {
-			t.Fatalf("ParseTransport(%q) accepted a blank name", name)
-		}
 	}
 }
 

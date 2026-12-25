@@ -19,9 +19,9 @@ import (
 
 	"golang.org/x/crypto/hkdf"
 
-	"github.com/kongesque/line-cli/internal/fault"
-	"github.com/kongesque/line-cli/internal/session"
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/internal/fault"
+	"github.com/zylen-det/line-tui/internal/session"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 const MaxAttachmentBytes = 20 << 20

@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 func refreshAt(now time.Time, token *line.TokenV3IssueResult) time.Time {

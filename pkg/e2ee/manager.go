@@ -13,9 +13,8 @@ import (
 	"strings"
 	"sync"
 
-	gen "github.com/kongesque/line-cli/pkg"
-	"github.com/kongesque/line-cli/pkg/line"
-	"github.com/kongesque/line-cli/pkg/ltsm"
+	gen "github.com/zylen-det/line-tui/pkg"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 var (
@@ -54,12 +53,8 @@ type groupChannelCacheID struct {
 	senderKeyID int
 }
 
-func isFatalLTSMError(err error) bool {
-	return errors.Is(err, ltsm.ErrAbort)
-}
-
 /*
-This wraps the JS runner to perform storage init, key/channel handling, and e2ee encrypt/decrypt.
+This wraps the pure-Go runner to perform storage init, key/channel handling, and e2ee encrypt/decrypt.
 */
 type Manager struct {
 	runner      cryptoRunner
@@ -90,8 +85,7 @@ type Manager struct {
 	groupChannelLRU []groupChannelCacheID
 }
 
-// cryptoRunner is implemented by the LTSM runtime (LINE for Chrome sessions)
-// and the pure-Go runtime (LEGY sessions).
+// cryptoRunner is implemented by the pure-Go runtime (LEGY sessions).
 type cryptoRunner interface {
 	ResetEpoch() uint64
 	KeyLoad(b64Key string) (int, error)
@@ -113,33 +107,29 @@ type cryptoRunner interface {
 	ChannelDecryptV2(channelID int, to, from string, senderKeyID, receiverKeyID, contentType int, ciphertext string) (string, string, error)
 }
 
-var (
-	_ cryptoRunner = (*gen.Runner)(nil)
-	_ cryptoRunner = (*gen.GoRunner)(nil)
-)
+var _ cryptoRunner = (*gen.GoRunner)(nil)
 
-// NewManager uses the LTSM runtime that LINE for Chrome sessions need.
-func NewManager() (*Manager, error) {
-	r, err := gen.GetRunner()
-	if err != nil {
-		return nil, err
-	}
-	return newManager(r), nil
-}
-
-// NewGoManager uses the pure-Go runtime of LEGY sessions.
-func NewGoManager() *Manager {
+// NewManager uses the pure-Go runtime for LEGY sessions.
+func NewManager() *Manager {
 	return newManager(gen.GetGoRunner())
 }
 
-// NewManagerForKeys picks the runtime that can load the saved keys.
+// NewManagerForKeys returns a Manager if the saved keys are in LEGY format,
+// or ErrLegacyKeyFormat if they came from a Chrome session.
 func NewManagerForKeys(exported map[string]string) (*Manager, error) {
-	for _, key := range exported {
-		if gen.IsGoExportedKey(key) {
-			return NewGoManager(), nil
+	if len(exported) > 0 {
+		hasGoKey := false
+		for _, key := range exported {
+			if gen.IsGoExportedKey(key) {
+				hasGoKey = true
+				break
+			}
+		}
+		if !hasGoKey {
+			return nil, gen.ErrLegacyKeyFormat
 		}
 	}
-	return NewManager()
+	return NewManager(), nil
 }
 
 func newManager(r cryptoRunner) *Manager {
@@ -395,9 +385,6 @@ func (m *Manager) EncryptMessageV2Raw(chatID, from string, myKeyID int, peerPubK
 
 	ctB64, err := m.runner.ChannelEncryptV2(chanID, chatID, from, senderKeyID, receiverKeyID, contentType, seq, string(payloadJSON))
 	if err != nil {
-		if isFatalLTSMError(err) {
-			return nil, err
-		}
 		// Fall back to V1 encryption (some clients like iOS still use V1).
 		return m.encryptV1Chunks(chanID, senderKeyID, receiverKeyID, payloadJSON)
 	}
@@ -619,9 +606,6 @@ func (m *Manager) DecryptMessageV2(msg *line.Message) (string, error) {
 
 	pt, _, err := m.runner.ChannelDecryptV2(chanID, msg.To, msg.From, senderKeyID, receiverKeyID, msg.ContentType, base64.StdEncoding.EncodeToString(cipher))
 	if err != nil {
-		if isFatalLTSMError(err) {
-			return "", err
-		}
 		// V2 decrypt failed, try V1 as fallback (some clients like iOS still use V1)
 		cipherV1, err2 := assembleCipherV1(msg.Chunks)
 		if err2 != nil {
@@ -817,9 +801,6 @@ func (m *Manager) DecryptGroupMessage(msg *line.Message, chatMid string) (string
 
 	pt, _, err := m.runner.ChannelDecryptV2(chanID, msg.To, msg.From, senderKeyID, groupKeyID, msg.ContentType, base64.StdEncoding.EncodeToString(cipher))
 	if err != nil {
-		if isFatalLTSMError(err) {
-			return "", groupKeyID, err
-		}
 		// V2 decrypt failed, try V1 as fallback (some clients like iOS still use V1)
 		cipherV1, err2 := assembleCipherV1(msg.Chunks)
 		if err2 != nil {

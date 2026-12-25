@@ -8,7 +8,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 func TestFileStore_RoundTripAndPermissions(t *testing.T) {
@@ -156,5 +156,51 @@ func TestFileStore_PathResolutionAndManagerPrepare(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Dir(override)); err != nil {
 		t.Fatalf("PrepareStorage() did not create state dir: %v", err)
+	}
+}
+
+func TestSavedSessionTransportCompatibility(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "session.json")
+	store := FileStore{Path: path}
+
+	// LEGY session loads and passes Manager.Do without error.
+	if err := store.Save(&State{
+		Version:     1,
+		AccessToken: "legy-token",
+		MID:         "u-legy",
+		Transport:   line.TransportLEGY,
+	}); err != nil {
+		t.Fatalf("Save LEGY failed: %v", err)
+	}
+	mgr := NewManager(store)
+	called := false
+	if err := mgr.Do(func(API) error {
+		called = true
+		return nil
+	}); err != nil {
+		t.Fatalf("LEGY session Do failed: %v", err)
+	}
+	if !called {
+		t.Fatal("LEGY session did not execute call")
+	}
+
+	// Chrome-transport sessions (empty or "chrome") must fail explicitly with ErrUnsupportedTransport.
+	for _, raw := range []line.Transport{"", "chrome"} {
+		if err := store.Save(&State{
+			Version:     1,
+			AccessToken: "chrome-token",
+			MID:         "u-chrome",
+			Transport:   raw,
+		}); err != nil {
+			t.Fatalf("Save Chrome (%q) failed: %v", raw, err)
+		}
+		err := mgr.Do(func(API) error {
+			t.Fatalf("Chrome session (%q) unexpectedly executed call", raw)
+			return nil
+		})
+		if !errors.Is(err, ErrUnsupportedTransport) {
+			t.Fatalf("Chrome session (%q) err = %v, want ErrUnsupportedTransport", raw, err)
+		}
 	}
 }

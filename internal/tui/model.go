@@ -11,8 +11,8 @@ import (
 	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
-	"github.com/kongesque/line-cli/internal/backend"
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/internal/backend"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 type ModalKind uint8
@@ -194,21 +194,21 @@ type AppModel struct {
 	msgWrapCache        map[string]*chatWrapCache
 
 	// Inline image thumbnail cache, graphics protocol, & viewer state
-	thumbCache     map[string]*thumbEntry
-	thumbLRU       *list.List
-	avatarCache    map[string]*avatarEntry
-	thumbFetchSem  chan struct{}
-	thumbDecodeSem chan struct{}
-	imageProtocol  ImageProtocol
-	imageQuality   ImageQuality
-	nextKittyID    uint32
-	activeKittyIDs []uint32
-	lastPlacements []inlinePlacement
+	thumbCache         map[string]*thumbEntry
+	thumbLRU           *list.List
+	avatarCache        map[string]*avatarEntry
+	thumbFetchSem      chan struct{}
+	thumbDecodeSem     chan struct{}
+	imageProtocol      ImageProtocol
+	imageQuality       ImageQuality
+	nextKittyID        uint32
+	activeKittyIDs     []uint32
+	lastPlacements     []inlinePlacement
 	pendingGfxSeq      string
 	lastGfxSeq         string
 	lastRenderedScroll int
 	viewerChatID       string
-	viewerMsgID    string
+	viewerMsgID        string
 
 	// Composer
 	composer textarea.Model

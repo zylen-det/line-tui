@@ -398,9 +398,9 @@ func IsTalkExceptionNotFound(err error) bool {
 			strings.Contains(msg, "\"reason\": \"not found\""))
 }
 
-// IsBuddyEndpointUnavailable returns true when the LINE Chrome gateway rejects
-// BuddyService/getBuddyProfile with HTTP 404 (e.g. gateway code 10001),
-// indicating that the endpoint is not exposed on the gateway. Transient and
+// IsBuddyEndpointUnavailable returns true when LINE rejects
+// BuddyService/getBuddyProfile with HTTP 404 (e.g. code 10001),
+// indicating that the endpoint is not exposed. Transient and
 // authentication errors never match.
 func IsBuddyEndpointUnavailable(err error) bool {
 	if err == nil || IsAuthError(err) || IsTransientError(err) {

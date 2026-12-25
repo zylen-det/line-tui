@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	gen "github.com/kongesque/line-cli/pkg"
-	"github.com/kongesque/line-cli/pkg/e2ee"
-	"github.com/kongesque/line-cli/pkg/line"
+	gen "github.com/zylen-det/line-tui/pkg"
+	"github.com/zylen-det/line-tui/pkg/e2ee"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 // API is the portion of the upstream client used by the standalone CLI.
@@ -96,7 +96,7 @@ type Manager struct {
 	// LoginTransport is the transport a new login uses.
 	LoginTransport line.Transport
 	// LEGYAppVersion, when set, replaces the LINE app version that LEGY
-	// clients report. It has no effect on LINE for Chrome clients.
+	// clients report.
 	LEGYAppVersion string
 	ExportKeys     func(context.Context, API, *line.LoginResult) (map[string]string, error)
 	// CheckSavedKeys confirms that saved Letter Sealing keys hold the account's
@@ -118,7 +118,7 @@ func NewManager(store Store) *Manager {
 		CheckSavedKeys: checkSavedKeys,
 		Now:            time.Now,
 	}
-	manager.beginQRKey = func() (qrLoginKey, error) { return beginQRKey(manager.LoginTransport) }
+	manager.beginQRKey = beginQRKey
 	if preparer, ok := store.(StoragePreparer); ok {
 		manager.Storage = preparer
 	}
@@ -408,29 +408,8 @@ func matchCurrentKey(rawID int, public string, current *line.E2EEPublicKey) erro
 	return nil
 }
 
-func exportKeys(ctx context.Context, api API, res *line.LoginResult) (map[string]string, error) {
-	if t, ok := api.(interface{ UsesLEGY() bool }); ok && t.UsesLEGY() {
-		// LEGY keychains hold raw keys; there is no Chrome key storage.
-		return e2ee.NewGoManager().InitFromLoginKeyChain(res.E2EEPublicKey, res.EncryptedKeyChain)
-	}
-	mgr, err := e2ee.NewManager()
-	if err != nil {
-		return nil, err
-	}
-	identity, err := api.GetEncryptedIdentityV3Context(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if identity == nil {
-		return nil, errors.New("missing encrypted identity")
-	}
-	if err := mgr.InitStorage(identity.WrappedNonce, identity.KDFParameter1, identity.KDFParameter2); err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return mgr.InitFromLoginKeyChain(res.E2EEPublicKey, res.EncryptedKeyChain)
+func exportKeys(_ context.Context, _ API, res *line.LoginResult) (map[string]string, error) {
+	return e2ee.NewManager().InitFromLoginKeyChain(res.E2EEPublicKey, res.EncryptedKeyChain)
 }
 
 // Do is for read-only calls. The caller must hold Lock across the whole command.
@@ -465,6 +444,9 @@ func (m *Manager) do(ctx context.Context, call func(API) error, retry bool) erro
 	}
 	if s.Invalidated {
 		return ErrSessionInvalidated
+	}
+	if err := ValidateTransport(s); err != nil {
+		return err
 	}
 	api := m.ClientFor(s.AccessToken, s.Transport)
 	refreshed := false
@@ -594,6 +576,9 @@ func (m *Manager) RecoverStream(ctx context.Context, generation, accessToken str
 	if s.Invalidated {
 		return ErrSessionInvalidated
 	}
+	if err := ValidateTransport(s); err != nil {
+		return err
+	}
 	if s.AccessToken != accessToken {
 		return nil
 	}
@@ -680,6 +665,9 @@ func (m *Manager) ReserveSequence() (int64, error) {
 	if s.Invalidated {
 		return 0, ErrSessionInvalidated
 	}
+	if err := ValidateTransport(s); err != nil {
+		return 0, err
+	}
 	next := max(m.Now().UnixMilli()%1_000_000_000, s.LastReqSeq+1, 1)
 	if next > 2_147_483_647 {
 		return 0, errors.New("request sequence exhausted; run line login")
@@ -691,9 +679,8 @@ func (m *Manager) ReserveSequence() (int64, error) {
 	return next, nil
 }
 
-// LogoutContext revokes the saved session remotely once: AuthService/logoutV2
-// on the Chrome gateway, logoutZ on LEGY. Only explicit success or a confirmed
-// forced-logout response
+// LogoutContext revokes the saved session remotely once via logoutZ on LEGY.
+// Only explicit success or a confirmed forced-logout response
 // (line.IsLoggedOut) returns nil so the caller can remove local credentials.
 // Bare HTTP 401/403 (e.g. an expired access token), network, and transient
 // failures retain local credentials and return an error so the caller can retry
@@ -716,6 +703,9 @@ func (m *Manager) LogoutContext(ctx context.Context) error {
 	}
 	if s == nil || s.Invalidated || s.AccessToken == "" {
 		return nil
+	}
+	if err := ValidateTransport(s); err != nil {
+		return err
 	}
 	api := m.ClientFor(s.AccessToken, s.Transport)
 	err = api.LogoutContext(ctx)

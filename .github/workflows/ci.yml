@@ -1,0 +1,74 @@
+name: line-tui CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LINE_CLI_LIVE_READ: "0"
+  LINE_CLI_LIVE_WATCH: "0"
+  LINE_CLI_LIVE_SECURITY_READ: "0"
+  LINE_CLI_LIVE_SECURITY_SEND: "0"
+
+jobs:
+  crypto:
+    name: Runner and LTSM regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: true
+      - name: Verify toolchain
+        shell: bash
+        run: ./scripts/check-toolchain.sh
+      - name: Test signing and encryption runtime
+        run: go test -count=1 -timeout=20m ./pkg ./pkg/ltsm
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: true
+      - name: Verify toolchain
+        shell: bash
+        run: ./scripts/check-toolchain.sh
+      - name: Test and vet packages
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            go test ./internal/... ./cmd/line-tui ./pkg/line/... ./pkg/e2ee ./pkg/thrift
+          else
+            go test -race ./internal/... ./cmd/line-tui ./pkg/line/... ./pkg/e2ee ./pkg/thrift
+          fi
+          go vet ./internal/... ./cmd/line-tui ./pkg/line ./pkg/e2ee ./pkg/thrift ./pkg
+      - name: Format and static analysis
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          test -z "$(gofmt -l internal cmd/line-tui pkg/thrift)"
+          go run honnef.co/go/tools/cmd/staticcheck@latest ./internal/... ./cmd/line-tui ./pkg/line ./pkg/e2ee ./pkg/thrift ./pkg
+      - name: Build line-tui
+        shell: bash
+        run: ./build.sh
+      - name: Scan source and built binary
+        shell: bash
+        run: |
+          binary=./bin/line-tui
+          if [ "$RUNNER_OS" = "Windows" ]; then binary=./bin/line-tui.exe; fi
+          ./scripts/security-check.sh "$binary"

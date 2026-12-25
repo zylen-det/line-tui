@@ -11,7 +11,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 const (

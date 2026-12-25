@@ -1,6 +1,7 @@
 package line
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
 
 type observedOBSRequest struct {
@@ -92,8 +95,8 @@ func TestDownloadOBSPlainMatchesChromeRequestFlow(t *testing.T) {
 		if req.headers.Get("X-Line-Access") != "obs-token" {
 			t.Fatalf("request %d X-Line-Access = %q", i, req.headers.Get("X-Line-Access"))
 		}
-		if req.headers.Get("X-Line-Application") != lineApplicationHeader {
-			t.Fatalf("request %d X-Line-Application = %q, want %q", i, req.headers.Get("X-Line-Application"), lineApplicationHeader)
+		if req.headers.Get("X-Line-Application") != DeviceAndroidSecondary.ApplicationHeader() {
+			t.Fatalf("request %d X-Line-Application = %q, want %q", i, req.headers.Get("X-Line-Application"), DeviceAndroidSecondary.ApplicationHeader())
 		}
 		if req.headers.Get("X-Talk-Meta") != "" {
 			t.Fatalf("plain request %d unexpectedly sent X-Talk-Meta", i)
@@ -207,8 +210,8 @@ func TestDownloadOBSResourceUsesReceiveServiceAndSID(t *testing.T) {
 		if req.headers.Get("X-Line-Access") != "obs-token" {
 			t.Fatalf("request %d X-Line-Access = %q", i, req.headers.Get("X-Line-Access"))
 		}
-		if req.headers.Get("X-Line-Application") != lineApplicationHeader {
-			t.Fatalf("request %d X-Line-Application = %q, want %q", i, req.headers.Get("X-Line-Application"), lineApplicationHeader)
+		if req.headers.Get("X-Line-Application") != DeviceAndroidSecondary.ApplicationHeader() {
+			t.Fatalf("request %d X-Line-Application = %q, want %q", i, req.headers.Get("X-Line-Application"), DeviceAndroidSecondary.ApplicationHeader())
 		}
 		if req.headers.Get("X-Talk-Meta") != "" {
 			t.Fatalf("album request %d unexpectedly sent X-Talk-Meta", i)
@@ -427,20 +430,24 @@ func TestDownloadAlbumPreviewMatchesLINERequestContract(t *testing.T) {
 	client.HTTPClient = &http.Client{
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			channelRequests++
-			if req.URL.Path != "/api/talk/thrift/Talk/ChannelService/issueChannelToken" {
+			if req.URL.Path != "/CH4" {
 				t.Fatalf("channel token path = %q", req.URL.Path)
 			}
 			body, err := io.ReadAll(req.Body)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if string(body) != `["1341209850"]` {
-				t.Fatalf("channel token body = %q", body)
+			method, _, args, err := thrift.ReadMessage(body)
+			if err != nil || method != "issueChannelToken" || args.Str(1) != "1341209850" {
+				t.Fatalf("channel token call = %q %v", method, err)
 			}
-			return obsResponse(
-				http.StatusOK,
-				`{"code":0,"message":"OK","data":{"channelAccessToken":"channel-token","expiration":9999999999999}}`,
-			), nil
+			reply, _ := thrift.WriteMessage("issueChannelToken", thrift.MessageReply, 0, []thrift.Field{{
+				ID: 0, Type: thrift.TypeStruct, Value: []thrift.Field{
+					{ID: 5, Type: thrift.TypeString, Value: "channel-token"},
+					{ID: 3, Type: thrift.TypeI64, Value: int64(9999999999999)},
+				},
+			}})
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(reply))}, nil
 		}),
 	}
 
@@ -578,7 +585,7 @@ func TestDownloadOBSAllEncryptedMediaUseFullObject(t *testing.T) {
 				t.Fatal("download requested a preview or wrong object", requests)
 			}
 			for _, request := range requests {
-				if request.query != "p=a+b%26c" || request.headers.Get("X-Talk-Meta") == "" || request.headers.Get("X-Line-Access") != "obs-token" || request.headers.Get("X-Line-Application") != lineApplicationHeader {
+				if request.query != "p=a+b%26c" || request.headers.Get("X-Talk-Meta") == "" || request.headers.Get("X-Line-Access") != "obs-token" || request.headers.Get("X-Line-Application") != DeviceAndroidSecondary.ApplicationHeader() {
 					t.Fatal("incorrect media headers/query")
 				}
 			}
@@ -599,7 +606,13 @@ func TestAcquireChannelAccessTokenContextCancellationDoesNotStall(t *testing.T) 
 			}
 			select {
 			case <-release:
-				return obsResponse(http.StatusOK, `{"code":0,"message":"OK","data":{"channelAccessToken":"channel-token","expiration":9999999999999}}`), nil
+				reply, _ := thrift.WriteMessage("issueChannelToken", thrift.MessageReply, 0, []thrift.Field{{
+					ID: 0, Type: thrift.TypeStruct, Value: []thrift.Field{
+						{ID: 5, Type: thrift.TypeString, Value: "channel-token"},
+						{ID: 3, Type: thrift.TypeI64, Value: int64(9999999999999)},
+					},
+				}})
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(reply))}, nil
 			case <-req.Context().Done():
 				return nil, req.Context().Err()
 			}

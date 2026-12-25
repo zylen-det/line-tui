@@ -1,6 +1,7 @@
 package messaging
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -10,10 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kongesque/line-cli/internal/fault"
-	"github.com/kongesque/line-cli/internal/session"
-	"github.com/kongesque/line-cli/pkg/e2ee"
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/internal/fault"
+	"github.com/zylen-det/line-tui/internal/session"
+	"github.com/zylen-det/line-tui/pkg/e2ee"
+	"github.com/zylen-det/line-tui/pkg/line"
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
 
 func TestGroupKeyRotationGuardRetiredVsStaleOwnKey(t *testing.T) {
@@ -110,7 +112,13 @@ func TestGroupKeyRegistrationValidatesAuthoritativeKeysAndMismatch(t *testing.T)
 		registrations := 0
 		wire.HTTPClient.Transport = claimTransport(func(r *http.Request) (*http.Response, error) {
 			registrations++
-			return claimResponse(r, http.StatusBadRequest, `{"code":10051,"message":"RESPONSE_ERROR","data":{"name":"TalkException","code":99,"reason":"invalid member count"}}`), nil
+			reply, _ := thrift.WriteMessage("registerE2EEGroupKey", thrift.MessageReply, 0, []thrift.Field{{
+				ID: 1, Type: thrift.TypeStruct, Value: []thrift.Field{
+					{ID: 1, Type: thrift.TypeI32, Value: int32(99)},
+					{ID: 2, Type: thrift.TypeString, Value: "invalid member count"},
+				},
+			}})
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(reply))}, nil
 		})
 		api := &groupRegistrationAPI{fakeAPI: f, wire: wire}
 		c.Session.NewClient = func(string) session.API { return api }
@@ -130,7 +138,7 @@ func TestGroupKeyRegistrationValidatesAuthoritativeKeysAndMismatch(t *testing.T)
 		f.groupErr = line.ErrGroupKeyNotFound
 		wire := line.NewClient("synthetic-token")
 		wire.HTTPClient.Transport = claimTransport(func(r *http.Request) (*http.Response, error) {
-			return claimResponse(r, http.StatusServiceUnavailable, `{"code":10051,"message":"RESPONSE_ERROR","data":{"name":"TalkException","code":100,"reason":"exceed max member"}}`), nil
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("unavailable"))}, nil
 		})
 		c.Session.NewClient = func(string) session.API { return &groupKeysWireAPI{fakeAPI: f, wire: wire} }
 		result, err := c.SendMentionsWithOptionsContext(context.Background(), "c-group", "hello", "", nil, SendOptions{AllowPlaintext: true})
@@ -151,13 +159,14 @@ func (a *groupKeysWireAPI) GetLastE2EEPublicKeysContext(ctx context.Context, cha
 
 func TestSend1to1ReceiverKeyRejectedActionableWithoutRetry(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		body string
-		file bool
+		name   string
+		code   int32
+		reason string
+		file   bool
 	}{
-		{"code83-text", `{"code":10051,"message":"RESPONSE_ERROR","data":{"name":"TalkException","code":83,"reason":"invalid receiver key"}}`, false},
-		{"code84-text", `{"code":10051,"message":"RESPONSE_ERROR","data":{"name":"TalkException","code":84,"reason":"E2EE_UPDATE_RECEIVER_KEY"}}`, false},
-		{"code88-file", `{"code":10051,"message":"RESPONSE_ERROR","data":{"name":"TalkException","code":88,"reason":"E2EE_RECEIVER_DISABLED"}}`, true},
+		{"code83-text", 83, "invalid receiver key", false},
+		{"code84-text", 84, "E2EE_UPDATE_RECEIVER_KEY", false},
+		{"code88-file", 88, "E2EE_RECEIVER_DISABLED", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, f, crypt, store := setup(t, false)
@@ -165,7 +174,13 @@ func TestSend1to1ReceiverKeyRejectedActionableWithoutRetry(t *testing.T) {
 			sendCalls := 0
 			wire.HTTPClient.Transport = claimTransport(func(r *http.Request) (*http.Response, error) {
 				sendCalls++
-				return claimResponse(r, http.StatusBadRequest, tc.body), nil
+				reply, _ := thrift.WriteMessage("sendMessage", thrift.MessageReply, 0, []thrift.Field{{
+					ID: 1, Type: thrift.TypeStruct, Value: []thrift.Field{
+						{ID: 1, Type: thrift.TypeI32, Value: tc.code},
+						{ID: 2, Type: thrift.TypeString, Value: tc.reason},
+					},
+				}})
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(reply))}, nil
 			})
 			if tc.file {
 				c.crypto = &fileCrypto{fakeCrypto: crypt}

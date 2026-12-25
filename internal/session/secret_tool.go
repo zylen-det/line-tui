@@ -46,7 +46,7 @@ func (s secretToolStore) command(action string, input []byte) secretResult {
 		}
 		args = append(args, "--label="+label)
 	}
-	args = append(args, "service", "io.github.kongesque.line-cli.encryption", "account", account)
+	args = append(args, "service", "io.github.zylen-det.line-tui.encryption", "account", account)
 	return s.run(args, input)
 }
 func (s secretToolStore) loadKey() ([]byte, error) {

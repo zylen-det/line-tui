@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/kongesque/line-cli/internal/fault"
+	"github.com/zylen-det/line-tui/internal/fault"
 )
 
 // MaxImagePixels bounds decoding memory independently of the compressed file size.

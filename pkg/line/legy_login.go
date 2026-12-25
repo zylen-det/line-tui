@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	gen "github.com/kongesque/line-cli/pkg"
-	"github.com/kongesque/line-cli/pkg/thrift"
+	gen "github.com/zylen-det/line-tui/pkg"
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
 
 // legyLoginRequest omits an empty certificate, verifier, and secret, as
@@ -43,16 +43,9 @@ func (c *Client) legyLoginRequest(loginType int, identifier, password, certifica
 	}
 }
 
-// loginSecret creates the email-login key in the runtime the transport uses.
+// loginSecret creates the email-login key in the pure-Go runtime.
 func (c *Client) loginSecret() (*gen.SecretResult, error) {
-	if c.legy() {
-		return gen.GetGoRunner().GenerateE2EESecret()
-	}
-	r, err := gen.GetRunner()
-	if err != nil {
-		return nil, err
-	}
-	return r.GenerateE2EESecret()
+	return gen.GetGoRunner().GenerateE2EESecret()
 }
 
 // legyLoginPoll waits for the phone to approve an email login. LEGY answers
@@ -64,7 +57,7 @@ func (c *Client) legyLoginPoll(verifier, path string, wait time.Duration) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	c.setClientIdentity(req, "")
+	c.setClientIdentity(req)
 	req.Header.Set("x-lal", "en_US")
 	req.Header.Set("x-lpv", "1")
 	req.Header.Set("x-lhm", http.MethodGet)

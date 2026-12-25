@@ -12,10 +12,9 @@ import (
 
 	"golang.org/x/crypto/curve25519"
 
-	gen "github.com/kongesque/line-cli/pkg"
-	"github.com/kongesque/line-cli/pkg/line"
-	"github.com/kongesque/line-cli/pkg/ltsm"
-	"github.com/kongesque/line-cli/pkg/thrift"
+	gen "github.com/zylen-det/line-tui/pkg"
+	"github.com/zylen-det/line-tui/pkg/line"
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
 
 // goAccount logs in through a synthetic keychain and returns a pure-Go manager
@@ -28,11 +27,11 @@ func goAccount(t *testing.T, rawKeyID int32) (m *Manager, exported map[string]st
 		t.Fatal(err)
 	}
 	loginPub, _ := hex.DecodeString(secret.PublicKeyHex)
-	serverPriv, serverPub, err := ltsm.GenerateKeyPair()
+	serverPriv, serverPub, err := gen.GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	priv, public, err := ltsm.GenerateKeyPair()
+	priv, public, err := gen.GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,10 +144,14 @@ func TestGoManagerLoginAndMessaging(t *testing.T) {
 }
 
 func TestGoManagerRejectsChromeKeys(t *testing.T) {
-	m := NewGoManager()
-	err := m.LoadMyKeyFromExportedMap(map[string]string{"1001": base64.StdEncoding.EncodeToString(make([]byte, 48))})
+	m := NewManager()
+	chromeKeys := map[string]string{"1001": base64.StdEncoding.EncodeToString(make([]byte, 48))}
+	err := m.LoadMyKeyFromExportedMap(chromeKeys)
 	if !errors.Is(err, gen.ErrLegacyKeyFormat) {
 		t.Fatalf("err = %v", err)
+	}
+	if _, err := NewManagerForKeys(chromeKeys); !errors.Is(err, gen.ErrLegacyKeyFormat) {
+		t.Fatalf("NewManagerForKeys err = %v", err)
 	}
 }
 

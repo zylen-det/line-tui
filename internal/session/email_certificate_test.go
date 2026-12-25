@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 func emailCertState() *State {

@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	gen "github.com/kongesque/line-cli/pkg"
-	"github.com/kongesque/line-cli/pkg/thrift"
+	gen "github.com/zylen-det/line-tui/pkg"
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
 
 // legyHandler answers LEGY calls by path and method.

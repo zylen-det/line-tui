@@ -1,6 +1,5 @@
-// Package ltsm implements LINE's Letter Sealing encryption protocol in pure Go,
-// eliminating the need for the ltsm.wasm binary and wazero runtime.
-package ltsm
+// Pure-Go implementation of LINE's Letter Sealing encryption protocol.
+package line
 
 import (
 	"crypto/aes"

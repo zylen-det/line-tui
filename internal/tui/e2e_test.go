@@ -12,16 +12,19 @@ import (
 	"io"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	teatest "github.com/charmbracelet/x/exp/teatest/v2"
-	"github.com/kongesque/line-cli/internal/backend"
-	"github.com/kongesque/line-cli/internal/session"
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/internal/backend"
+	"github.com/zylen-det/line-tui/internal/session"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 var ansiSeq = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
@@ -65,22 +68,22 @@ func (s *memStore) Delete() error {
 // session.API (session.Manager, messaging.Client, events.Watcher, LineService, AppModel) is real.
 type fakeLineAPI struct {
 	session.API
-	mu            sync.Mutex
-	boxes         []line.MessageBox
-	inactiveIDs   map[string]bool
-	contacts      map[string]line.ContactWrapper
-	chats         map[string]line.Chat
-	history       map[string][]*line.Message
-	obsData       map[string][]byte
-	obsRequests   []string
-	sendErr       error
-	sendCalls     int
-	reactCalls    int
-	sseCh         chan string
-	sseReady      chan struct{}
-	loginEmail    string
-	loginPass     string
-	nextRev       int64
+	mu          sync.Mutex
+	boxes       []line.MessageBox
+	inactiveIDs map[string]bool
+	contacts    map[string]line.ContactWrapper
+	chats       map[string]line.Chat
+	history     map[string][]*line.Message
+	obsData     map[string][]byte
+	obsRequests []string
+	sendErr     error
+	sendCalls   int
+	reactCalls  int
+	sseCh       chan string
+	sseReady    chan struct{}
+	loginEmail  string
+	loginPass   string
+	nextRev     int64
 }
 
 func newFakeLineAPI() *fakeLineAPI {
@@ -334,19 +337,268 @@ func typeText(tm *teatest.TestModel, s string) {
 	}
 }
 
+type termScreen struct {
+	w, h           int
+	grid           [][]rune
+	row, col       int
+	saveR, saveC   int
+}
+
+func newTermScreen(w, h int) *termScreen {
+	grid := make([][]rune, h)
+	for i := range grid {
+		grid[i] = make([]rune, w)
+		for j := range grid[i] {
+			grid[i][j] = ' '
+		}
+	}
+	return &termScreen{w: w, h: h, grid: grid}
+}
+
+func (s *termScreen) clearRow(r, from, to int) {
+	if r < 0 || r >= s.h {
+		return
+	}
+	from = max(0, from)
+	to = min(s.w, to)
+	for c := from; c < to; c++ {
+		s.grid[r][c] = ' '
+	}
+}
+
+func (s *termScreen) clearAll() {
+	for r := 0; r < s.h; r++ {
+		s.clearRow(r, 0, s.w)
+	}
+}
+
+func (s *termScreen) scrollUp() {
+	for r := 0; r < s.h-1; r++ {
+		copy(s.grid[r], s.grid[r+1])
+	}
+	s.clearRow(s.h-1, 0, s.w)
+}
+
+func (s *termScreen) write(b []byte) {
+	for i := 0; i < len(b); {
+		if b[i] == 0x1b && i+1 < len(b) {
+			next := b[i+1]
+			if next == '[' {
+				// CSI sequence
+				j := i + 2
+				for j < len(b) && (b[j] < 0x40 || b[j] > 0x7e) {
+					j++
+				}
+				if j >= len(b) {
+					break
+				}
+				s.handleCSI(string(b[i+2:j]), b[j])
+				i = j + 1
+				continue
+			}
+			if next == ']' || next == '_' || next == 'P' || next == '^' || next == 'X' {
+				// OSC / APC / DCS / PM / SOS: skip until ST (\x1b\\) or BEL (\x07 for OSC)
+				j := i + 2
+				for j < len(b) {
+					if next == ']' && b[j] == 0x07 {
+						j++
+						break
+					}
+					if b[j] == 0x1b && j+1 < len(b) && b[j+1] == '\\' {
+						j += 2
+						break
+					}
+					j++
+				}
+				i = j
+				continue
+			}
+			switch next {
+			case '7':
+				s.saveR, s.saveC = s.row, s.col
+			case '8':
+				s.row, s.col = s.saveR, s.saveC
+			case 'M':
+				s.row = max(0, s.row-1)
+			}
+			i += 2
+			continue
+		}
+
+		switch b[i] {
+		case '\r':
+			s.col = 0
+			i++
+		case '\n':
+			if s.row+1 >= s.h {
+				s.scrollUp()
+			} else {
+				s.row++
+			}
+			i++
+		case '\b':
+			s.col = max(0, s.col-1)
+			i++
+		case '\t':
+			s.col = min(s.w-1, (s.col/8+1)*8)
+			i++
+		default:
+			if b[i] < 0x20 {
+				i++
+				continue
+			}
+			r, sz := utf8.DecodeRune(b[i:])
+			i += sz
+			rw := ansi.StringWidth(string(r))
+			if rw < 1 {
+				rw = 1
+			}
+			if s.row >= 0 && s.row < s.h && s.col >= 0 && s.col < s.w {
+				s.grid[s.row][s.col] = r
+				for k := 1; k < rw && s.col+k < s.w; k++ {
+					s.grid[s.row][s.col+k] = 0
+				}
+				s.col += rw
+			}
+		}
+	}
+}
+
+func (s *termScreen) handleCSI(params string, final byte) {
+	if strings.HasPrefix(params, "?") {
+		return
+	}
+	parts := strings.Split(params, ";")
+	arg := func(idx, def int) int {
+		if idx >= len(parts) || parts[idx] == "" {
+			return def
+		}
+		v, err := strconv.Atoi(parts[idx])
+		if err != nil {
+			return def
+		}
+		return v
+	}
+	switch final {
+	case 'H', 'f':
+		s.row = min(s.h-1, max(0, arg(0, 1)-1))
+		s.col = min(s.w-1, max(0, arg(1, 1)-1))
+	case 'A':
+		s.row = max(0, s.row-arg(0, 1))
+	case 'B':
+		s.row = min(s.h-1, s.row+arg(0, 1))
+	case 'C':
+		s.col = min(s.w-1, s.col+arg(0, 1))
+	case 'D':
+		s.col = max(0, s.col-arg(0, 1))
+	case 'E':
+		s.row = min(s.h-1, s.row+arg(0, 1))
+		s.col = 0
+	case 'F':
+		s.row = max(0, s.row-arg(0, 1))
+		s.col = 0
+	case 'G':
+		s.col = min(s.w-1, max(0, arg(0, 1)-1))
+	case 'd':
+		s.row = min(s.h-1, max(0, arg(0, 1)-1))
+	case 'J':
+		switch arg(0, 0) {
+		case 0:
+			s.clearRow(s.row, s.col, s.w)
+			for r := s.row + 1; r < s.h; r++ {
+				s.clearRow(r, 0, s.w)
+			}
+		case 1:
+			for r := 0; r < s.row; r++ {
+				s.clearRow(r, 0, s.w)
+			}
+			s.clearRow(s.row, 0, s.col+1)
+		case 2, 3:
+			s.clearAll()
+		}
+	case 'K':
+		switch arg(0, 0) {
+		case 0:
+			s.clearRow(s.row, s.col, s.w)
+		case 1:
+			s.clearRow(s.row, 0, s.col+1)
+		case 2:
+			s.clearRow(s.row, 0, s.w)
+		}
+	case 'X':
+		s.clearRow(s.row, s.col, s.col+arg(0, 1))
+	case 's':
+		s.saveR, s.saveC = s.row, s.col
+	case 'u':
+		s.row, s.col = s.saveR, s.saveC
+	}
+}
+
+func (s *termScreen) String() string {
+	var b strings.Builder
+	for r := 0; r < s.h; r++ {
+		if r > 0 {
+			b.WriteByte('\n')
+		}
+		for _, ch := range s.grid[r] {
+			if ch != 0 {
+				b.WriteRune(ch)
+			}
+		}
+	}
+	return b.String()
+}
+
 func waitForText(t *testing.T, tm *teatest.TestModel, substrs ...string) {
 	t.Helper()
 	var acc strings.Builder
+	screen := newTermScreen(120, 30)
+	offset := 0
 	teatest.WaitFor(t, tm.Output(), func(out []byte) bool {
-		acc.WriteString(plainOutput(out))
+		if len(out) > offset {
+			delta := out[offset:]
+			offset = len(out)
+			acc.WriteString(plainOutput(delta))
+			screen.write(delta)
+		}
 		s := acc.String()
+		scr := screen.String()
 		for _, sub := range substrs {
-			if !strings.Contains(s, sub) {
+			if !strings.Contains(s, sub) && !strings.Contains(scr, sub) {
 				return false
 			}
 		}
 		return true
 	}, teatest.WithDuration(5*time.Second), teatest.WithCheckInterval(15*time.Millisecond))
+}
+
+func scrollUpUntilText(t *testing.T, tm *teatest.TestModel, substrs ...string) {
+	t.Helper()
+	var acc strings.Builder
+	screen := newTermScreen(120, 30)
+	offset := 0
+	teatest.WaitFor(t, tm.Output(), func(out []byte) bool {
+		if len(out) > offset {
+			delta := out[offset:]
+			offset = len(out)
+			acc.WriteString(plainOutput(delta))
+			screen.write(delta)
+		}
+		s := acc.String()
+		scr := screen.String()
+		allFound := true
+		for _, sub := range substrs {
+			if !strings.Contains(s, sub) && !strings.Contains(scr, sub) {
+				allFound = false
+				break
+			}
+		}
+		if allFound {
+			return true
+		}
+		tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyPgUp}))
+		return false
+	}, teatest.WithDuration(5*time.Second), teatest.WithCheckInterval(20*time.Millisecond))
 }
 
 func quitAndDrain(t *testing.T, tm *teatest.TestModel) {
@@ -699,11 +951,7 @@ func TestE2E_ChatHistoryPaginationAndMediaTypes(t *testing.T) {
 
 	// Focus conversation and scroll up to trigger older-history pagination (page 2 has 001..015).
 	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab}))
-	for i := 0; i < 35; i++ {
-		tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyPgUp}))
-		time.Sleep(10 * time.Millisecond)
-	}
-	waitForText(t, tm, "history-msg-001")
+	scrollUpUntilText(t, tm, "history-msg-001")
 
 	quitAndDrain(t, tm)
 	fm := tm.FinalModel(t).(*AppModel)
@@ -1208,11 +1456,7 @@ func TestE2E_LocalHistoryPersistenceAcrossRestarts(t *testing.T) {
 	waitForText(t, tm1, "Bob", "persist-msg-105")
 
 	tm1.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab}))
-	for i := 0; i < 35; i++ {
-		tm1.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyPgUp}))
-		time.Sleep(10 * time.Millisecond)
-	}
-	waitForText(t, tm1, "persist-msg-001")
+	scrollUpUntilText(t, tm1, "persist-msg-001")
 	quitAndDrain(t, tm1)
 
 	// Simulate LINE server retention cutoff: server now only retains the newest 3 messages.
@@ -1233,11 +1477,7 @@ func TestE2E_LocalHistoryPersistenceAcrossRestarts(t *testing.T) {
 
 	// Scrolling up must paginate through local HistoryStore ("local:" cursor) back to msg-001.
 	tm2.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab}))
-	for i := 0; i < 35; i++ {
-		tm2.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyPgUp}))
-		time.Sleep(10 * time.Millisecond)
-	}
-	waitForText(t, tm2, "persist-msg-001")
+	scrollUpUntilText(t, tm2, "persist-msg-001")
 	quitAndDrain(t, tm2)
 
 	fm2 := tm2.FinalModel(t).(*AppModel)

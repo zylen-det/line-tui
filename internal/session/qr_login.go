@@ -7,8 +7,8 @@ import (
 	"net/url"
 	"time"
 
-	runner "github.com/kongesque/line-cli/pkg"
-	"github.com/kongesque/line-cli/pkg/line"
+	runner "github.com/zylen-det/line-tui/pkg"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 const QRLoginMaxAttempts = 3
@@ -49,15 +49,8 @@ type qrLoginKey interface {
 	Close() error
 }
 
-func beginQRKey(transport line.Transport) (qrLoginKey, error) {
-	if transport == line.TransportLEGY {
-		return runner.GetGoRunner().BeginQRLoginKey()
-	}
-	r, err := runner.GetRunner()
-	if err != nil {
-		return nil, err
-	}
-	return r.BeginQRLoginKey()
+func beginQRKey() (qrLoginKey, error) {
+	return runner.GetGoRunner().BeginQRLoginKey()
 }
 
 // LoginQR owns fresh-session retries and the login-key lease through export and

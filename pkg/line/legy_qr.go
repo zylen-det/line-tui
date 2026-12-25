@@ -16,7 +16,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/kongesque/line-cli/pkg/thrift"
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
 
 const (

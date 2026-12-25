@@ -4,6 +4,6 @@
 set -eu
 compiler=$("${GO:-go}" env GOVERSION)
 if [ "$compiler" != "go1.27.5" ]; then
-  printf '%s\n' "LINE CLI requires the reviewed Go 1.27.5 toolchain (selected: $compiler). Set GOTOOLCHAIN=go1.27.5." >&2
+  printf '%s\n' "line-tui requires the reviewed Go 1.27.5 toolchain (selected: $compiler). Set GOTOOLCHAIN=go1.27.5." >&2
   exit 1
 fi

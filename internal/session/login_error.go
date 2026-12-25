@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 type LoginStage string
@@ -36,10 +36,7 @@ type LoginError struct {
 func (e *LoginError) Unwrap() error { return e.cause }
 
 func (e *LoginError) Error() string {
-	displaced := " LINE may already have replaced the previous Chrome-style session."
-	if e.Transport == line.TransportLEGY {
-		displaced = " LINE may already have signed out another secondary-device session."
-	}
+	displaced := " LINE may already have signed out another secondary-device session."
 	if !e.Dispatched && errors.Is(e.cause, context.Canceled) {
 		return "Cancelled. Your saved session was not changed."
 	}

@@ -1,9 +1,7 @@
 package line
 
-// LEGY transport. LINE ends LINE for Chrome on 2027-01-26, which retires the
-// line-chrome-gw JSON gateway and CHROMEOS logins. LEGY speaks compact Thrift
-// directly; endpoints, device profile, and headers follow beeper/line PR #372
-// (d9e01e1) and evex-dev/linejs.
+// LEGY transport. LEGY speaks compact Thrift directly; endpoints, device
+// profile, and headers follow beeper/line PR #372 (d9e01e1) and evex-dev/linejs.
 
 import (
 	"bytes"
@@ -15,37 +13,21 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/kongesque/line-cli/pkg/thrift"
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
 
 // Transport selects the LINE endpoint family a client speaks.
+// LEGY is the only supported transport.
 type Transport string
 
 const (
-	// TransportChrome is the LINE for Chrome gateway (line-chrome-gw). A saved
-	// session with no transport uses it; new sign-ins use LEGY.
-	TransportChrome Transport = ""
 	// TransportLEGY is LINE's native compact-Thrift endpoint.
 	TransportLEGY Transport = "legy"
 )
 
-// ParseTransport accepts the user-facing transport names.
-func ParseTransport(name string) (Transport, error) {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "chrome":
-		return TransportChrome, nil
-	case "legy":
-		return TransportLEGY, nil
-	}
-	return "", fmt.Errorf("unknown transport %q (use chrome or legy)", name)
-}
-
 // String returns the user-facing transport name.
 func (t Transport) String() string {
-	if t == TransportLEGY {
-		return "legy"
-	}
-	return "chrome"
+	return string(t)
 }
 
 // DeviceProfile is the LINE secondary-device identity sent to LEGY.
@@ -122,13 +104,8 @@ func (c *Client) SetLEGYAppVersion(v string) {
 	c.Device = dev
 }
 
-func (c *Client) legy() bool { return c.Transport == TransportLEGY }
-
-// SetTransport selects the transport for later requests.
+// SetTransport sets the transport field (kept for interface compatibility).
 func (c *Client) SetTransport(t Transport) { c.Transport = t }
-
-// UsesLEGY reports whether the client speaks LEGY.
-func (c *Client) UsesLEGY() bool { return c.legy() }
 
 func (c *Client) device() DeviceProfile {
 	if c.Device.Name != "" {
@@ -144,26 +121,16 @@ func (c *Client) legyBaseURL() string {
 	return LEGYBaseURL
 }
 
-// userAgent returns the User-Agent for the selected transport.
+// userAgent returns the User-Agent for LEGY requests.
 func (c *Client) userAgent() string {
-	if c.legy() {
-		return c.device().UserAgent()
-	}
-	return UserAgent
+	return c.device().UserAgent()
 }
 
-// setClientIdentity sets the user agent and application header for the
-// selected transport. chromeApplication is the x-line-application value the
-// Chrome gateway request has always sent.
-func (c *Client) setClientIdentity(req *http.Request, chromeApplication string) {
-	if c.legy() {
-		dev := c.device()
-		req.Header.Set("User-Agent", dev.UserAgent())
-		req.Header.Set("x-line-application", dev.ApplicationHeader())
-		return
-	}
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-application", chromeApplication)
+// setClientIdentity sets the user agent and application header for LEGY requests.
+func (c *Client) setClientIdentity(req *http.Request) {
+	dev := c.device()
+	req.Header.Set("User-Agent", dev.UserAgent())
+	req.Header.Set("x-line-application", dev.ApplicationHeader())
 }
 
 type legyCall struct {
@@ -195,7 +162,7 @@ func (c *Client) callLEGY(ctx context.Context, call legyCall, exceptionName stri
 	}
 	// Never let a transport replay a call; a mutation is attempted once.
 	req.GetBody = nil
-	c.setClientIdentity(req, "")
+	c.setClientIdentity(req)
 	req.Header.Set("Content-Type", "application/x-thrift")
 	req.Header.Set("Accept", "application/x-thrift")
 	req.Header.Set("x-lal", "en_US")

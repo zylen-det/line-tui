@@ -1,12 +1,15 @@
 package line
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
 
 func TestExplicitPeerCapabilityDoesNotConflateMalformedKeys(t *testing.T) {
@@ -53,39 +56,53 @@ func TestExplicitGroupCapabilityExcludesAuthAndMissingKey(t *testing.T) {
 }
 
 func TestGetLastE2EEPublicKeysSingleArgAndErrors(t *testing.T) {
-	var gotPath, gotBody string
+	var gotPath string
+	var gotChatMid string
 	c := NewClient("token")
 	c.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		gotPath = req.URL.Path
 		b, _ := io.ReadAll(req.Body)
-		gotBody = string(b)
+		if _, _, args, err := thrift.ReadMessage(b); err == nil {
+			gotChatMid = args.Str(2)
+		}
+		reply, _ := thrift.WriteMessage("getLastE2EEPublicKeys", thrift.MessageReply, 0, []thrift.Field{{
+			ID: 0, Type: thrift.TypeMap, Value: thrift.Map{
+				KeyType: thrift.TypeString, ValType: thrift.TypeStruct,
+				Entries: []thrift.MapEntry{
+					{Key: "u-self", Value: []thrift.Field{{ID: 2, Type: thrift.TypeI32, Value: int32(11)}, {ID: 4, Type: thrift.TypeString, Value: []byte{0, 0, 0}}}},
+					{Key: "u-peer", Value: []thrift.Field{{ID: 2, Type: thrift.TypeI32, Value: int32(22)}, {ID: 4, Type: thrift.TypeString, Value: []byte{4, 16, 65}}}},
+				},
+			},
+		}})
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     make(http.Header),
-			Body: io.NopCloser(strings.NewReader(
-				`{"code":0,"message":"OK","data":{"u-self":{"keyId":11,"keyData":"AAAA"},"u-peer":{"keyId":22,"keyData":"BBBB"}}}`,
-			)),
+			Body:       io.NopCloser(bytes.NewReader(reply)),
 		}, nil
 	})
 	keys, err := c.GetLastE2EEPublicKeysContext(context.Background(), "c-group-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotPath != "/api/talk/thrift/Talk/TalkService/getLastE2EEPublicKeys" || gotBody != `["c-group-1"]` {
-		t.Fatalf("unexpected RPC request: path=%q body=%q", gotPath, gotBody)
+	if gotPath != "/S4" || gotChatMid != "c-group-1" {
+		t.Fatalf("unexpected RPC request: path=%q chatMid=%q", gotPath, gotChatMid)
 	}
-	if len(keys) != 2 || keys["u-self"].KeyID != 11 || keys["u-peer"].KeyData != "BBBB" {
+	if len(keys) != 2 || keys["u-self"].KeyID != 11 || keys["u-peer"].KeyID != 22 {
 		t.Fatalf("unexpected keys: %+v", keys)
 	}
 
-	// Non-zero gateway code preserves TalkException classification without leaking body.
+	// Non-zero TalkException preserves classification without leaking body.
 	c.HTTPClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		reply, _ := thrift.WriteMessage("getLastE2EEPublicKeys", thrift.MessageReply, 0, []thrift.Field{{
+			ID: 1, Type: thrift.TypeStruct, Value: []thrift.Field{
+				{ID: 1, Type: thrift.TypeI32, Value: int32(98)},
+				{ID: 2, Type: thrift.TypeString, Value: "member settings off: hide-me"},
+			},
+		}})
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     make(http.Header),
-			Body: io.NopCloser(strings.NewReader(
-				`{"code":10051,"message":"RESPONSE_ERROR","data":{"name":"TalkException","code":98,"reason":"member settings off","secret":"hide-me"}}`,
-			)),
+			Body:       io.NopCloser(bytes.NewReader(reply)),
 		}, nil
 	})
 	_, err = c.GetLastE2EEPublicKeysContext(context.Background(), "c-group-1")

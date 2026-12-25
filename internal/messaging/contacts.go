@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"regexp"
 
-	"github.com/kongesque/line-cli/internal/fault"
-	"github.com/kongesque/line-cli/internal/session"
+	"github.com/zylen-det/line-tui/internal/fault"
+	"github.com/zylen-det/line-tui/internal/session"
 )
 
 var fullUserID = regexp.MustCompile(`^(?:[uU][A-Za-z0-9_-]{43}|u[0-9a-f]{32})$`)

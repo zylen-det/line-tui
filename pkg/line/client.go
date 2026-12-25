@@ -18,22 +18,15 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	gen "github.com/kongesque/line-cli/pkg"
-	"github.com/kongesque/line-cli/pkg/line/password"
+	gen "github.com/zylen-det/line-tui/pkg"
+	"github.com/zylen-det/line-tui/pkg/line/password"
 )
 
 const (
-	BaseURL               = "https://line-chrome-gw.line-apps.com/api/talk/thrift/Talk"
-	ShopBaseURL           = "https://line-chrome-gw.line-apps.com/api/shop/thrift/ShopService"
-	ExtensionVersion      = "3.7.2"
-	UserAgent             = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 	rpcClientTimeout      = 30 * time.Second
 	obsMaxRetries         = 5
-	lineApplicationHeader = "CHROMEOS\t" + ExtensionVersion + "\tChrome_OS\t"
-	// OBS uploads have always sent the header without the trailing tab.
-	chromeOBSUploadApplication = "CHROMEOS\t3.7.2\tChrome_OS"
-	albumPreviewChannelID      = "1341209850"
-	albumPreviewTID            = "f482x482"
+	albumPreviewChannelID = "1341209850"
+	albumPreviewTID       = "f482x482"
 )
 
 var (
@@ -51,7 +44,7 @@ type Client struct {
 	PublicMediaClient *http.Client
 	AccessToken       string
 
-	// Transport selects the LINE for Chrome gateway (default) or LEGY.
+	// Transport is the endpoint family (LEGY).
 	Transport Transport
 	// Device overrides the LEGY device profile; LEGYBaseURL overrides the
 	// LEGY host (tests only).
@@ -132,6 +125,7 @@ func NewClient(token string) *Client {
 		HTTPClient:  &http.Client{Timeout: rpcClientTimeout},
 		OBSClient:   &http.Client{},
 		AccessToken: token,
+		Transport:   TransportLEGY,
 	}
 }
 
@@ -223,14 +217,7 @@ func (c *Client) Login(email, pass, certificate string) (*LoginResult, error) {
 // ClearLoginKey releases the email flow's ephemeral key after completion or
 // failure. Call only after keychain export. An active QR lease cannot be cleared.
 func (c *Client) ClearLoginKey() error {
-	if c.legy() {
-		return gen.GetGoRunner().ClearLoginKey()
-	}
-	r, err := gen.GetRunner()
-	if err != nil {
-		return err
-	}
-	return r.ClearLoginKey()
+	return gen.GetGoRunner().ClearLoginKey()
 }
 
 func isLoginNotSupported(err error) bool {
@@ -245,89 +232,7 @@ func isLoginNotSupported(err error) bool {
 }
 
 func (c *Client) WaitForLogin(verifier string, noE2EE bool) (*LoginResult, error) {
-	if c.legy() {
-		return c.legyWaitForLogin(verifier, noE2EE)
-	}
-	if noE2EE {
-		return c.waitForLoginJQ(verifier)
-	}
-	return c.waitForLoginLF1(verifier)
-}
-
-// waitForLoginJQ polls the JQ endpoint for LSOFF accounts (no E2EE).
-func (c *Client) waitForLoginJQ(verifier string) (*LoginResult, error) {
-	url := "https://line-chrome-gw.line-apps.com/api/talk/long-polling/JQ"
-
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-chrome-version", ExtensionVersion)
-	req.Header.Set("x-lal", "en_US")
-	req.Header["X-Line-Session-ID"] = []string{verifier}
-	req.Header["X-LST"] = []string{"180000"}
-
-	hmacRunner, err := gen.GetRunner()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get HMAC runner: %w", err)
-	}
-
-	path := strings.Split(url, "https://line-chrome-gw.line-apps.com")[1]
-	signature, err := hmacRunner.GetSignature(path, "", c.AccessToken)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate HMAC for polling: %w", err)
-	}
-	req.Header.Set("x-hmac", signature)
-
-	pollClient := c.loginPollHTTPClient(200 * time.Second)
-	resp, err := doLINERequest(pollClient, req)
-	if err != nil {
-		return nil, err
-	}
-
-	body, err := readResponseBody(resp, maxRPCResponseBytes)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkLoginPollingStatus(resp.StatusCode, body); err != nil {
-		return nil, err
-	}
-
-	// JQ response: {"data":{"result":{"verifier":"...","authPhase":"QRCODE_VERIFIED",...}}}
-	var wrapper struct {
-		Code    *int   `json:"code"`
-		Message string `json:"message"`
-		Data    struct {
-			Result struct {
-				Verifier  string `json:"verifier"`
-				AuthPhase string `json:"authPhase"`
-			} `json:"result"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &wrapper); err != nil {
-		return nil, fmt.Errorf("failed to parse JQ polling response: %w", err)
-	}
-	if wrapper.Code != nil && *wrapper.Code != 0 {
-		return nil, loginPollingError(resp.StatusCode, body)
-	}
-
-	if wrapper.Data.Result.AuthPhase != "QRCODE_VERIFIED" {
-		return nil, fmt.Errorf("JQ polling: unexpected authPhase %q", wrapper.Data.Result.AuthPhase)
-	}
-
-	finalVerifier := strings.TrimSpace(wrapper.Data.Result.Verifier)
-	if finalVerifier == "" {
-		finalVerifier = verifier
-	}
-	log.Printf("[LINE] JQ poll verified, finalizing non-E2EE login")
-	res, err := c.LoginV2WithVerifier(finalVerifier)
-	if err != nil {
-		return nil, fmt.Errorf("non-E2EE login finalization failed: %w", err)
-	}
-	res.NoE2EE = true
-	return res, nil
+	return c.legyWaitForLogin(verifier, noE2EE)
 }
 
 func (c *Client) loginPollHTTPClient(timeout time.Duration) *http.Client {
@@ -336,121 +241,6 @@ func (c *Client) loginPollHTTPClient(timeout time.Duration) *http.Client {
 		pollClient.Transport = c.HTTPClient.Transport
 	}
 	return pollClient
-}
-
-// checkLoginPollingStatus detects gateway 10052 + nested statusCode 410
-// (verification expired) or non-200 HTTP failures on LF1/JQ polling without
-// leaking raw server bodies.
-func checkLoginPollingStatus(httpStatus int, body []byte) error {
-	var envelope struct {
-		Code *int `json:"code"`
-		Data struct {
-			StatusCode int `json:"statusCode"`
-		} `json:"data"`
-	}
-	if json.Unmarshal(body, &envelope) == nil && envelope.Code != nil && *envelope.Code == 10052 && envelope.Data.StatusCode == http.StatusGone {
-		return ErrLoginVerificationExpired
-	}
-	if httpStatus != http.StatusOK {
-		return loginPollingError(httpStatus, body)
-	}
-	return nil
-}
-
-func loginPollingError(httpStatus int, body []byte) error {
-	if err := responseError(httpStatus, body); err != nil {
-		return err
-	}
-	return &ResponseError{Status: httpStatus}
-}
-
-// waitForLoginLF1 polls the LF1 endpoint for LSON accounts (E2EE).
-func (c *Client) waitForLoginLF1(verifier string) (*LoginResult, error) {
-	url := "https://line-chrome-gw.line-apps.com/api/talk/long-polling/LF1"
-
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-chrome-version", ExtensionVersion)
-	req.Header.Set("x-lal", "en_US")
-	req.Header["X-Line-Session-ID"] = []string{verifier}
-	req.Header["X-LST"] = []string{"110000"}
-
-	hmacRunner, err := gen.GetRunner()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get HMAC runner: %w", err)
-	}
-
-	path := strings.Split(url, "https://line-chrome-gw.line-apps.com")[1]
-	signature, err := hmacRunner.GetSignature(path, "", c.AccessToken)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate HMAC for polling: %w", err)
-	}
-	req.Header.Set("x-hmac", signature)
-
-	pollClient := c.loginPollHTTPClient(120 * time.Second)
-	resp, err := doLINERequest(pollClient, req)
-	if err != nil {
-		return nil, err
-	}
-
-	body, err := readResponseBody(resp, maxRPCResponseBytes)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkLoginPollingStatus(resp.StatusCode, body); err != nil {
-		return nil, err
-	}
-
-	var wrapper struct {
-		Code    *int               `json:"code"`
-		Message string             `json:"message"`
-		Data    LoginPollingResult `json:"data"`
-	}
-	if err := json.Unmarshal(body, &wrapper); err != nil {
-		return nil, fmt.Errorf("failed to parse LF1 polling response: %w", err)
-	}
-	if wrapper.Code != nil && *wrapper.Code != 0 {
-		return nil, loginPollingError(resp.StatusCode, body)
-	}
-
-	meta := wrapper.Data.Result.Metadata
-
-	// LSON path: confirm E2EE handshake first, then finalize with verifier
-	if meta.EncryptedKeyChain != "" && meta.PublicKey != "" {
-		if err := c.ConfirmE2EELogin(verifier, meta.PublicKey, meta.EncryptedKeyChain); err != nil {
-			log.Printf("[LINE] ConfirmE2EELogin failed: %v", err)
-		} else {
-			if res, err := c.LoginV2WithVerifier(verifier); err != nil {
-				log.Printf("[LINE] LoginV2WithVerifier failed: %v", err)
-			} else {
-				res.EncryptedKeyChain = meta.EncryptedKeyChain
-				res.E2EEPublicKey = meta.PublicKey
-				res.E2EEVersion = meta.E2EEVersion
-				res.E2EEKeyID = meta.KeyID
-				return res, nil
-			}
-		}
-	}
-
-	// Direct token in LF1 response (some login flows)
-	if meta.AuthToken != "" || meta.Certificate != "" {
-		return &LoginResult{
-			AuthToken:   meta.AuthToken,
-			Certificate: meta.Certificate,
-		}, nil
-	}
-
-	// Fallback: try finalizing with verifier directly
-	log.Printf("[LINE] No E2EE key chain in LF1 response, attempting direct login")
-	if res, err := c.LoginV2WithVerifier(verifier); err != nil {
-		return nil, fmt.Errorf("login finalization failed: %w", err)
-	} else {
-		return res, nil
-	}
 }
 
 func (c *Client) GetRSAKeyInfo() (*RSAKeyInfo, error) {
@@ -475,213 +265,22 @@ func (c *Client) callRPC(service, method string, args ...interface{}) ([]byte, e
 }
 
 func (c *Client) callRPCContext(ctx context.Context, service, method string, args ...interface{}) ([]byte, error) {
-	return c.callRPCWithBaseURLContext(ctx, BaseURL, service, method, args...)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.callLEGYRPC(ctx, service, method, args)
 }
 
 func (c *Client) callShopRPC(service, method string, args ...interface{}) ([]byte, error) {
-	return c.callRPCWithBaseURL(ShopBaseURL, service, method, args...)
-}
-
-func (c *Client) callRPCWithBaseURL(baseURL, service, method string, args ...interface{}) ([]byte, error) {
-	return c.callRPCWithBaseURLContext(context.Background(), baseURL, service, method, args...)
-}
-
-func (c *Client) callRPCWithBaseURLContext(ctx context.Context, baseURL, service, method string, args ...interface{}) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if c.legy() {
-		if baseURL != BaseURL {
-			return nil, fmt.Errorf("%s/%s is not available over LEGY", service, method)
-		}
-		return c.callLEGYRPC(ctx, service, method, args)
-	}
-	url := fmt.Sprintf("%s/%s/%s", baseURL, service, method)
-
-	var bodyBytes []byte
-	if len(args) == 0 {
-		bodyBytes = []byte("[]")
-	} else {
-		var err error
-		bodyBytes, err = json.Marshal(args)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal args: %w", err)
-		}
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-chrome-version", ExtensionVersion)
-	req.Header.Set("x-line-application", "CHROMEOS\t3.7.2\tChrome_OS")
-	req.Header.Set("x-lal", "en_US")
-	if c.AccessToken != "" {
-		req.Header.Set("x-line-access", c.AccessToken)
-		req.Header.Set("Cookie", fmt.Sprintf("lct=%s", c.AccessToken))
-	}
-
-	hmacRunner, err := gen.GetRunner()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get HMAC runner: %w", err)
-	}
-
-	signature, err := hmacRunner.GetSignature(strings.Split(url, "https://line-chrome-gw.line-apps.com")[1], string(bodyBytes), c.AccessToken)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate HMAC signature: %w", err)
-	}
-	req.Header.Set("x-hmac", signature)
-
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	resp, err := doLINERequest(c.HTTPClient, req)
-	if err != nil {
-		return nil, requestFailure("transport", err)
-	}
-	c.recordClock(resp.Header)
-
-	respBody, err := readResponseBody(resp, maxRPCResponseBytes)
-	if err != nil {
-		return nil, requestFailure("response_read", err)
-	}
-	if err := responseError(resp.StatusCode, respBody); err != nil && (resp.StatusCode != 200 || IsAuthError(err)) {
-		return nil, err
-	}
-	// Non-authentication envelopes retain the method-specific capability handling.
-	return respBody, nil
-}
-
-// ConfirmE2EELogin completes the E2EE handshake after LF1 by hashing the encrypted key
-// chain and posting it alongside the verifier.
-func (c *Client) ConfirmE2EELogin(verifier, serverPublicKeyB64, encryptedKeyChainB64 string) error {
-	runner, err := gen.GetRunner()
-	if err != nil {
-		return fmt.Errorf("failed to init runner: %w", err)
-	}
-
-	hash, err := runner.GenerateConfirmHash(serverPublicKeyB64, encryptedKeyChainB64)
-	if err != nil {
-		return fmt.Errorf("failed to derive confirm hash: %w", err)
-	}
-
-	bodyBytes, err := json.Marshal([]string{verifier, hash})
-	if err != nil {
-		return fmt.Errorf("failed to marshal confirm payload: %w", err)
-	}
-
-	url := "https://line-chrome-gw.line-apps.com/api/talk/thrift/Talk/AuthService/confirmE2EELogin"
-	respBytes, err := c.postWithHMAC(url, bodyBytes)
-	if err != nil {
-		return err
-	}
-
-	var wrapper struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    string `json:"data"`
-	}
-	if err := json.Unmarshal(respBytes, &wrapper); err != nil {
-		return fmt.Errorf("failed to parse confirmE2EELogin response: %w", err)
-	}
-	if wrapper.Code != 0 {
-		return fmt.Errorf("confirmE2EELogin failed: %s", wrapper.Message)
-	}
-
-	return nil
-}
-
-// postWithHMAC is a small helper for non-standard RPC endpoints that still expect
-// the same headers and HMAC signature as the Talk endpoints.
-func (c *Client) postWithHMAC(fullURL string, body []byte) ([]byte, error) {
-	return c.postWithHMACContext(context.Background(), fullURL, body)
-}
-
-func (c *Client) postWithHMACContext(ctx context.Context, fullURL string, body []byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, "POST", fullURL, bytes.NewBuffer(body))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-chrome-version", ExtensionVersion)
-	req.Header.Set("x-line-application", "CHROMEOS\t3.7.2\tChrome_OS")
-	req.Header.Set("x-lal", "en_US")
-	if c.AccessToken != "" {
-		req.Header.Set("x-line-access", c.AccessToken)
-		req.Header.Set("Cookie", fmt.Sprintf("lct=%s", c.AccessToken))
-	}
-
-	hmacRunner, err := gen.GetRunner()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get HMAC runner: %w", err)
-	}
-
-	path := strings.Split(fullURL, "https://line-chrome-gw.line-apps.com")[1]
-	signature, err := hmacRunner.GetSignature(path, string(body), c.AccessToken)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate HMAC signature: %w", err)
-	}
-	req.Header.Set("x-hmac", signature)
-
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	resp, err := doLINERequest(c.HTTPClient, req)
-	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
-	}
-
-	respBody, err := readResponseBody(resp, maxRPCResponseBytes)
-	if err != nil {
-		return nil, fmt.Errorf("read LINE response: %w", err)
-	}
-	if err := responseError(resp.StatusCode, respBody); err != nil {
-		return nil, err
-	}
-	return respBody, nil
+	return nil, fmt.Errorf("%s/%s is not available over LEGY", service, method)
 }
 
 func (c *Client) RefreshAccessToken(refreshToken string) (*TokenV3IssueResult, error) {
 	return c.RefreshAccessTokenContext(context.Background(), refreshToken, 0)
 }
 
-func (c *Client) RefreshAccessTokenContext(ctx context.Context, refreshToken string, retryCount int) (*TokenV3IssueResult, error) {
-	if c.legy() {
-		return c.legyRefreshAccessToken(ctx, refreshToken)
-	}
-	url := "https://line-chrome-gw.line-apps.com/api/auth/tokenRefresh"
-
-	reqBody := RefreshAccessTokenRequest{
-		RefreshToken: refreshToken,
-		RetryCount:   retryCount,
-	}
-
-	bodyBytes, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal refresh request: %w", err)
-	}
-
-	respBytes, err := c.postWithHMACContext(ctx, url, bodyBytes)
-	if err != nil {
-		return nil, refreshFailure(err)
-	}
-	// Other gateway calls reply with a {code, message, data} envelope, and
-	// beeper/line#260 decodes a wrapped refresh reply; accept that and the bare
-	// token. A reply dropped here may already have rotated the refresh token on
-	// the server, stranding the session (kongesque/line-cli#29).
-	res, err := parseTokenRefresh(respBytes)
-	if err != nil {
-		return nil, err
-	}
-
-	// The session owner publishes credentials only after persistence.
-
-	return res, nil
+func (c *Client) RefreshAccessTokenContext(ctx context.Context, refreshToken string, _ int) (*TokenV3IssueResult, error) {
+	return c.legyRefreshAccessToken(ctx, refreshToken)
 }
 
 func parseTokenRefresh(body []byte) (*TokenV3IssueResult, error) {
@@ -750,7 +349,7 @@ func (c *Client) UploadOBSPlainContext(ctx context.Context, data []byte, oid str
 	obsParamsJSON, _ := json.Marshal(obsParams)
 	obsParamsB64 := base64.StdEncoding.EncodeToString(obsParamsJSON)
 
-	c.setClientIdentity(req, chromeOBSUploadApplication)
+	c.setClientIdentity(req)
 	req.Header.Set("x-lal", "en_US")
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Obs-Params", obsParamsB64)
@@ -817,7 +416,7 @@ func (c *Client) UploadOBSWithSIDContext(ctx context.Context, data []byte, sid s
 	obsParamsJSON, _ := json.Marshal(obsParams)
 	obsParamsB64 := base64.StdEncoding.EncodeToString(obsParamsJSON)
 
-	c.setClientIdentity(req, chromeOBSUploadApplication)
+	c.setClientIdentity(req)
 	req.Header.Set("x-lal", "en_US")
 	// OBS expects application/octet-stream for binary uploads
 	req.Header.Set("Content-Type", "application/octet-stream")
@@ -886,7 +485,7 @@ func (c *Client) UploadOBSWithOIDAndSIDContext(ctx context.Context, data []byte,
 	obsParamsJSON, _ := json.Marshal(obsParams)
 	obsParamsB64 := base64.StdEncoding.EncodeToString(obsParamsJSON)
 
-	c.setClientIdentity(req, chromeOBSUploadApplication)
+	c.setClientIdentity(req)
 	req.Header.Set("x-lal", "en_US")
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Obs-Params", obsParamsB64)
@@ -956,7 +555,7 @@ func (c *Client) DownloadOBSPublicResourceWithOptions(ctx context.Context, resou
 		if err != nil {
 			return nil, fmt.Errorf("failed to create public media request: %w", err)
 		}
-		req.Header.Set("User-Agent", UserAgent)
+		req.Header.Set("User-Agent", c.userAgent())
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -1262,7 +861,7 @@ func (c *Client) newOBSDownloadRequest(ctx context.Context, requestURL, obsToken
 	if err != nil {
 		return nil, err
 	}
-	c.setClientIdentity(req, lineApplicationHeader)
+	c.setClientIdentity(req)
 	if obsToken != "" {
 		req.Header.Set("x-line-access", obsToken)
 	}
@@ -1315,47 +914,5 @@ func (c *Client) constructTalkMeta(messageID string) string {
 }
 
 func (c *Client) GetPageInfo(url string) (*PageInfoResult, error) {
-	if c.legy() {
-		return nil, errors.New("GetPageInfo is not available over LEGY")
-	}
-	apiURL := "https://legy-jp.line-apps.com/sc/api/v2/pageinfo/get"
-	req, err := http.NewRequest("GET", apiURL, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	q := req.URL.Query()
-	q.Add("url", url)
-	q.Add("caller", "LINE_CHROME")
-	req.URL.RawQuery = q.Encode()
-
-	req.Header.Set("User-Agent", UserAgent)
-	if c.AccessToken != "" {
-		req.Header.Set("x-line-access", c.AccessToken)
-		req.Header.Set("Cookie", fmt.Sprintf("lct=%s", c.AccessToken))
-	}
-
-	resp, err := doLINERequest(c.HTTPClient, req)
-	if err != nil {
-		return nil, err
-	}
-
-	body, err := readResponseBody(resp, maxRPCResponseBytes)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("pageinfo request failed: %d", resp.StatusCode)
-	}
-
-	var wrapper PageInfoResponse
-	if err := json.Unmarshal(body, &wrapper); err != nil {
-		return nil, err
-	}
-
-	if wrapper.Code != 0 {
-		return nil, fmt.Errorf("pageinfo API error: %s", wrapper.Message)
-	}
-
-	return &wrapper.Result, nil
+	return nil, errors.New("GetPageInfo is not available over LEGY")
 }

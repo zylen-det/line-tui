@@ -7,31 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	gen "github.com/kongesque/line-cli/pkg"
-	"github.com/kongesque/line-cli/pkg/line"
-	"github.com/kongesque/line-cli/pkg/ltsm"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
-func TestIsFatalLTSMError(t *testing.T) {
-	if !isFatalLTSMError(ltsm.ErrAbort) {
-		t.Fatal("direct LTSM abort was not classified as fatal")
-	}
-	if !isFatalLTSMError(fmt.Errorf("decrypt failed: %w", ltsm.ErrAbort)) {
-		t.Fatal("wrapped LTSM abort was not classified as fatal")
-	}
-	if !isFatalLTSMError(fmt.Errorf("V2 failed: %w; V1 fallback failed: %w", errors.New("invalid V2 ciphertext"), ltsm.ErrAbort)) {
-		t.Fatal("LTSM abort in a combined fallback error was not classified as fatal")
-	}
-	if isFatalLTSMError(errors.New("authentication failed")) {
-		t.Fatal("ordinary decryption error was classified as fatal")
-	}
-}
-
 func TestGroupEncryptionV1RoundTrip(t *testing.T) {
-	m, err := NewManager()
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := NewManager()
 	sender, err := m.runner.KeyGenerate()
 	if err != nil {
 		t.Fatal(err)
@@ -124,10 +104,7 @@ func TestChannelFromKeyIDsReturnsMissingOwnPrivateKeyWhenPeerKeyKnown(t *testing
 }
 
 func TestWrapRegistrationGroupKeyReleasesTemporaryHandles(t *testing.T) {
-	m, err := NewManager()
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := NewManager()
 	ownKey, err := m.runner.KeyGenerate()
 	if err != nil {
 		t.Fatal(err)
@@ -223,41 +200,5 @@ func TestEncryptGroupMessageRawReturnsGroupKeyNotLoaded(t *testing.T) {
 	_, err := manager.EncryptGroupMessageRaw("c-group", "u-sender", 0, []byte(`{"text":"hello"}`))
 	if !errors.Is(err, ErrGroupKeyNotLoaded) {
 		t.Fatalf("err = %v, want ErrGroupKeyNotLoaded", err)
-	}
-}
-
-func TestManagerInvalidatesCachedHandlesAfterRunnerReset(t *testing.T) {
-	m, err := NewManager()
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.putGroupKeyLocked("c-group", 33, 500)
-	m.latestGroupKey["c-group"] = 33
-	m.putPeerChannelLocked("11|22", 600)
-	m.putGroupChannelLocked(groupChannelCacheID{chatMid: "c-group", groupKeyID: 33, senderKeyID: 11}, 700)
-
-	if !m.HasGroupKey("c-group", 33) {
-		t.Fatal("expected group key resident before runtime reset")
-	}
-
-	// Simulate an LTSM abort resetting the messaging runtime.
-	if err := m.runner.(*gen.Runner).ResetRuntime(); err != nil {
-		t.Fatalf("ResetRuntime failed: %v", err)
-	}
-
-	// Manager must detect the epoch change and drop all stale native handles
-	// rather than reusing dead handle IDs.
-	if m.HasGroupKey("c-group", 33) {
-		t.Fatal("stale group key remained resident after runtime reset")
-	}
-	if _, err := m.EncryptGroupMessageRaw("c-group", "u-sender", 0, []byte(`{"text":"hello"}`)); !errors.Is(err, ErrGroupKeyNotLoaded) {
-		t.Fatalf("expected ErrGroupKeyNotLoaded after runtime reset, got %v", err)
-	}
-	m.mu.Lock()
-	stalePeers := len(m.channelByPair)
-	staleGroupChans := len(m.groupSessionChannels)
-	m.mu.Unlock()
-	if stalePeers != 0 || staleGroupChans != 0 {
-		t.Fatalf("stale channels survived reset: peer=%d group=%d", stalePeers, staleGroupChans)
 	}
 }

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"sort"
 
-	"github.com/kongesque/line-cli/internal/session"
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/internal/session"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 // Membership is a read-only snapshot. Completeness means the requested map was

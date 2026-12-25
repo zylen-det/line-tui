@@ -53,13 +53,13 @@ type Reaction struct {
 }
 
 type Message struct {
-	ID             string
-	ChatID         string
-	SenderMID      string
-	SenderName     string
-	SenderAccentID int32
-	IsOutgoing     bool
-	SentAt         time.Time
+	ID               string
+	ChatID           string
+	SenderMID        string
+	SenderName       string
+	SenderAccentID   int32
+	IsOutgoing       bool
+	SentAt           time.Time
 	Kind             string // text, image, video, audio, sticker, file, contact, location, post_notification, rich, flex, unreadable, unsupported
 	Text             string
 	FileName         string
@@ -67,11 +67,11 @@ type Message struct {
 	StickerPackageID string
 	StickerID        string
 	ReplyToID        string
-	Encrypted      bool
-	Status         string
-	Error          string
-	SendState      SendState
-	Reactions      []Reaction
+	Encrypted        bool
+	Status           string
+	Error            string
+	SendState        SendState
+	Reactions        []Reaction
 }
 
 type Member struct {

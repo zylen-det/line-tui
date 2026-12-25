@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kongesque/line-cli/pkg/thrift"
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
 
 // Gateway methods line-cli defines but does not serve over LEGY. They are

@@ -21,45 +21,12 @@ func (c *Client) LoginV2(email, password, certificate, secret string) ([]byte, e
 }
 
 func (c *Client) LoginV2WithType(loginType int, email, password, certificate, secret string) ([]byte, error) {
-	if c.legy() {
-		return c.callRPC("AuthService", "loginV2", c.legyLoginRequest(loginType, email, password, certificate, "", secret))
-	}
-	req := LoginRequest{
-		Type:             loginType,
-		IdentityProvider: 1,
-		Identifier:       email,
-		Password:         password,
-		KeepLoggedIn:     false,
-		AccessLocation:   "",
-		SystemName:       "Chrome",
-		ModelName:        "",
-		Certificate:      certificate,
-		Verifier:         "",
-		Secret:           secret, // PIN for Secret for type 2
-		E2EEVersion:      1,
-	}
-	return c.callRPC("AuthService", "loginV2", req)
+	return c.callRPC("AuthService", "loginV2", c.legyLoginRequest(loginType, email, password, certificate, "", secret))
 }
 
 // LoginV2WithVerifier finalizes login using the verifier (post-E2EE confirm flow)
 func (c *Client) LoginV2WithVerifier(verifier string) (*LoginResult, error) {
-	var req any = LoginRequest{
-		Type:             1,
-		IdentityProvider: 1,
-		Identifier:       "",
-		Password:         "",
-		KeepLoggedIn:     false,
-		AccessLocation:   "",
-		SystemName:       "Chrome",
-		ModelName:        "",
-		Certificate:      "",
-		Verifier:         verifier,
-		Secret:           "",
-		E2EEVersion:      1,
-	}
-	if c.legy() {
-		req = c.legyLoginRequest(1, "", "", "", verifier, "")
-	}
+	req := c.legyLoginRequest(1, "", "", "", verifier, "")
 
 	respBytes, err := c.callRPC("AuthService", "loginV2", req)
 	if err != nil {
@@ -89,19 +56,9 @@ func (c *Client) LoginV2WithVerifier(verifier string) (*LoginResult, error) {
 	return &wrapper.Data, nil
 }
 
-// LogoutContext revokes the current session on LINE's servers: AuthService/logoutV2
-// on the gateway, AuthService/logoutZ on LEGY.
+// LogoutContext revokes the current session on LINE's servers using AuthService/logoutZ.
 func (c *Client) LogoutContext(ctx context.Context) error {
-	// LINE did not revoke a live LEGY session with logoutV2 (2026-12-07).
-	// linejs signs LEGY sessions out with logoutZ alone, and beeper/line uses
-	// it when logoutV2 fails. Each transport sends exactly one call.
-	var resp []byte
-	var err error
-	if c.legy() {
-		resp, err = c.callRPCContext(ctx, "AuthService", "logoutZ")
-	} else {
-		resp, err = c.callRPCContext(ctx, "AuthService", "logoutV2")
-	}
+	resp, err := c.callRPCContext(ctx, "AuthService", "logoutZ")
 	if err != nil {
 		return err
 	}

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 // Shared synthetic fixtures for package tests.
@@ -49,6 +49,7 @@ func envelopeState() *State {
 	return &State{Version: 1, MID: "synthetic-mid", AccessToken: "synthetic-access", RefreshToken: "synthetic-refresh",
 		Email: "synthetic@example.test", Certificate: "synthetic-cert", Generation: "synthetic-generation",
 		RefreshAt: time.Date(2026, 9, 13, 0, 0, 0, 0, time.UTC), LastReqSeq: 73, WatchRevision: &revision,
+		Transport:    line.TransportLEGY,
 		ExportedKeys: map[string]string{"key": "synthetic-letter-sealing-material"}}
 }
 

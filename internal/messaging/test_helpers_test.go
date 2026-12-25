@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kongesque/line-cli/internal/session"
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/internal/session"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 // Shared synthetic fixtures for package tests.
@@ -200,7 +200,7 @@ func (f *fakeCrypto) WrapGroupKeyForMember(string, int) (string, error) { return
 func (f *fakeCrypto) WrapRegistrationGroupKey(pubs []string) ([]string, error) {
 	out := make([]string, len(pubs))
 	for i := range pubs {
-		out[i] = "wrapped"
+		out[i] = base64.StdEncoding.EncodeToString([]byte("wrapped"))
 	}
 	return out, nil
 }
@@ -211,12 +211,18 @@ func encryptedChunks(sender, receiver int) []string {
 		binary.BigEndian.PutUint32(b, uint32(id))
 		return base64.StdEncoding.EncodeToString(b)
 	}
-	return []string{"header", "ciphertext", "tag", encode(sender), encode(receiver)}
+	return []string{
+		base64.StdEncoding.EncodeToString([]byte("header")),
+		base64.StdEncoding.EncodeToString([]byte("ciphertext")),
+		base64.StdEncoding.EncodeToString([]byte("tag")),
+		encode(sender),
+		encode(receiver),
+	}
 }
 
 func setup(t *testing.T, noE2EE bool) (*Client, *fakeAPI, *fakeCrypto, *memStore) {
 	t.Helper()
-	s := &memStore{state: &session.State{Version: 1, MID: "u-self", AccessToken: "secret", NoE2EE: noE2EE, ExportedKeys: map[string]string{"11": "export"}}}
+	s := &memStore{state: &session.State{Version: 1, MID: "u-self", AccessToken: "secret", NoE2EE: noE2EE, Transport: line.TransportLEGY, ExportedKeys: map[string]string{"11": "export"}}}
 	f := &fakeAPI{key: &line.E2EEPublicKey{KeyID: "22", PublicKey: testPublicKey}, store: s}
 	crypto := &fakeCrypto{payload: `{"text":"decrypted hello"}`}
 	m := session.NewManager(s)

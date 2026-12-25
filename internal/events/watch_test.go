@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kongesque/line-cli/internal/messaging"
-	"github.com/kongesque/line-cli/internal/session"
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/internal/messaging"
+	"github.com/zylen-det/line-tui/internal/session"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 type memoryStore struct {
@@ -108,7 +108,7 @@ func setup(t *testing.T) (*Watcher, *fakeAPI, *memoryStore, *bytes.Buffer) {
 	t.Helper()
 	locked := false
 	f := &fakeAPI{t: t, locked: &locked, latest: 10}
-	s := &memoryStore{state: &session.State{AccessToken: "secret", MID: "u-self", NoE2EE: true}}
+	s := &memoryStore{state: &session.State{AccessToken: "secret", MID: "u-self", NoE2EE: true, Transport: line.TransportLEGY}}
 	m := session.NewManager(s)
 	m.NewClient = func(string) session.API { return f }
 	out := new(bytes.Buffer)

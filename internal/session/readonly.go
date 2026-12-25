@@ -3,7 +3,7 @@ package session
 import (
 	"errors"
 
-	"github.com/kongesque/line-cli/internal/fault"
+	"github.com/zylen-det/line-tui/internal/fault"
 )
 
 // ErrReadOnly identifies a remote change refused because read-only mode is on.

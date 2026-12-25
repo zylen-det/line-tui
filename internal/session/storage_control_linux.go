@@ -266,7 +266,7 @@ func (s secretToolStore) loadKeyWithoutUnlock() ([]byte, error) {
 	if account == "" {
 		account = "default"
 	}
-	r := s.run([]string{"search", "--all", "service", "io.github.kongesque.line-cli.encryption", "account", account}, nil)
+	r := s.run([]string{"search", "--all", "service", "io.github.zylen-det.line-tui.encryption", "account", account}, nil)
 	defer clear(r.output)
 	if r.err != nil || r.code != 0 {
 		return nil, ErrStorageUnavailable
@@ -299,7 +299,7 @@ func (s secretToolStore) hasKeyWithoutUnlock() (bool, error) {
 	if account == "" {
 		account = "default"
 	}
-	r := s.run([]string{"search", "--all", "service", "io.github.kongesque.line-cli.encryption", "account", account}, nil)
+	r := s.run([]string{"search", "--all", "service", "io.github.zylen-det.line-tui.encryption", "account", account}, nil)
 	defer clear(r.output)
 	if r.err != nil || r.code != 0 {
 		return false, ErrStorageUnavailable

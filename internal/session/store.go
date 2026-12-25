@@ -4,7 +4,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/kongesque/line-cli/pkg/line"
+	"github.com/zylen-det/line-tui/pkg/line"
 )
 
 var ErrNotFound = errors.New("no saved LINE session; run line login")
@@ -15,6 +15,18 @@ var ErrSessionChanged = errors.New("LINE login changed; restart the command")
 
 // ErrWatchBusy means another line watch holds the watcher lock.
 var ErrWatchBusy = errors.New("another line watch is already running")
+
+// ErrUnsupportedTransport means a saved session used an unsupported transport
+// such as the retired LINE for Chrome gateway.
+var ErrUnsupportedTransport = errors.New("unsupported session transport; log in again")
+
+// ValidateTransport rejects saved sessions that were not created with LEGY.
+func ValidateTransport(s *State) error {
+	if s == nil || s.Transport == line.TransportLEGY {
+		return nil
+	}
+	return ErrUnsupportedTransport
+}
 
 // State is secret material. Never print it or include it in diagnostic errors.
 // Passwords are deliberately absent: expired refresh credentials require login.
@@ -37,8 +49,7 @@ type State struct {
 	RefreshAt         time.Time         `json:"refresh_at,omitempty"`
 	Invalidated       bool              `json:"invalidated,omitempty"`
 	LastReqSeq        int64             `json:"last_req_seq,omitempty"`
-	// Transport is the endpoint family the session logged in with; empty
-	// means the LINE for Chrome gateway.
+	// Transport is the endpoint family the session logged in with (LEGY).
 	Transport line.Transport `json:"transport,omitempty"`
 }
 

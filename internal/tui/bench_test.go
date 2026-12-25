@@ -8,7 +8,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/kongesque/line-cli/internal/backend"
+	"github.com/zylen-det/line-tui/internal/backend"
 )
 
 func newBenchmarkModel(width, height int) *AppModel {

@@ -15,7 +15,7 @@ static CFMutableDictionaryRef sessionQuery(const char *account) {
     CFMutableDictionaryRef q = CFDictionaryCreateMutable(NULL, 0,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFDictionarySetValue(q, kSecClass, kSecClassGenericPassword);
-    CFDictionarySetValue(q, kSecAttrService, CFSTR("io.github.kongesque.line-cli"));
+    CFDictionarySetValue(q, kSecAttrService, CFSTR("io.github.zylen-det.line-tui"));
     CFStringRef accountValue = CFStringCreateWithCString(NULL, account, kCFStringEncodingUTF8);
     CFDictionarySetValue(q, kSecAttrAccount, accountValue);
     CFRelease(accountValue);

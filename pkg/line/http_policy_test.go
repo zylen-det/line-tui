@@ -18,7 +18,7 @@ func auditResponse(r *http.Request, status int, body io.Reader) *http.Response {
 }
 
 func TestAuthenticatedRequestsRejectRedirects(t *testing.T) {
-	for _, path := range []string{"rpc", "obs", "sse"} {
+	for _, path := range []string{"rpc", "obs"} {
 		for _, target := range []string{"https://audit.invalid/collect", "http://audit.invalid/collect"} {
 			t.Run(path+"/"+strings.Split(target, ":")[0], func(t *testing.T) {
 				c := NewClient("synthetic-audit-token")
@@ -44,13 +44,6 @@ func TestAuthenticatedRequestsRejectRedirects(t *testing.T) {
 					_, _ = c.callRPCContext(context.Background(), "TalkService", "sendMessage", 1, map[string]string{"text": "synthetic"})
 				case "obs":
 					_, _ = c.downloadOBSObject(context.Background(), OBSBaseURL+"/r/talk/m/synthetic", "synthetic-obs-token", "123", 1024)
-				case "sse":
-					old := sseHTTPClient
-					t.Cleanup(func() { sseHTTPClient = old })
-					copy := *sseHTTPClient
-					copy.Transport = transport
-					sseHTTPClient = &copy
-					_ = c.ListenSSE(context.Background(), 0, func(string, string) {})
 				}
 				if redirected {
 					t.Fatalf("unsafe redirect followed: credential_forwarded=%t request_body_replayed=%t", credential, bodyReplayed)

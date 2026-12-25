@@ -1,22 +1,42 @@
 package line
 
 // GoRunner is the pure-Go Letter Sealing runtime for LEGY sessions. It holds
-// raw Curve25519 keys in process memory instead of the LTSM white-box runtime
-// the Chrome extension uses. Adapted from beeper/line PR #372 (pkg/runner.go
-// at d9e01e1); its method set matches Runner so pkg/e2ee can use either.
+// raw Curve25519 keys in process memory. Adapted from beeper/line PR #372
+// (pkg/runner.go at d9e01e1).
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
-	"github.com/kongesque/line-cli/pkg/ltsm"
-	"github.com/kongesque/line-cli/pkg/thrift"
+	"github.com/zylen-det/line-tui/pkg/thrift"
 )
+
+type SecretResult struct {
+	Secret       string `json:"secret"`
+	Pin          string `json:"pin"`
+	PublicKeyHex string `json:"publicKeyHex"`
+}
+
+var (
+	ErrLoginKeyBusy     = errors.New("another login key is active")
+	ErrQRLoginKeyClosed = errors.New("QR login key is closed")
+)
+
+type UnwrappedKey struct {
+	KeyID    int    `json:"keyId"`
+	Exported string `json:"exported"`
+	Version  int    `json:"version"`
+	RawKeyID int    `json:"rawKeyId"`
+}
 
 // Exported LEGY keys are base64 of "LKEY" || version || raw key ID ||
 // private key || public key, with big-endian 32-bit integers.
@@ -40,7 +60,7 @@ type GoRunner struct {
 	loginPrivKey []byte
 	qrLoginOwner *GoQRLoginKey
 	keys         map[int]*goKey
-	channels     map[int]*ltsm.Channel
+	channels     map[int]*Channel
 	nextID       int
 }
 
@@ -56,7 +76,7 @@ func GetGoRunner() *GoRunner {
 }
 
 func NewGoRunner() *GoRunner {
-	return &GoRunner{keys: make(map[int]*goKey), channels: make(map[int]*ltsm.Channel), nextID: 1}
+	return &GoRunner{keys: make(map[int]*goKey), channels: make(map[int]*Channel), nextID: 1}
 }
 
 // IsGoExportedKey reports whether an exported key uses the LEGY format.
@@ -86,7 +106,7 @@ func decodeExportedKey(b64 string) (*goKey, error) {
 		privKey:  bytes.Clone(raw[12:44]),
 		pubKey:   bytes.Clone(raw[44:76]),
 	}
-	derived, err := ltsm.PublicKeyFromPrivate(k.privKey)
+	derived, err := PublicKeyFromPrivate(k.privKey)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +131,7 @@ func (r *GoRunner) key(id int) (*goKey, error) {
 	return k, nil
 }
 
-func (r *GoRunner) channel(id int) (*ltsm.Channel, error) {
+func (r *GoRunner) channel(id int) (*Channel, error) {
 	ch, ok := r.channels[id]
 	if !ok {
 		return nil, fmt.Errorf("unknown channel: %d", id)
@@ -150,7 +170,7 @@ func (k *GoQRLoginKey) Generate() (string, error) {
 		return "", ErrQRLoginKeyClosed
 	}
 	clear(r.loginPrivKey)
-	priv, pub, err := ltsm.GenerateKeyPair()
+	priv, pub, err := GenerateKeyPair()
 	if err != nil {
 		r.loginPrivKey = nil
 		return "", errors.New("could not generate QR login key")
@@ -194,7 +214,7 @@ func (r *GoRunner) GenerateE2EESecret() (*SecretResult, error) {
 	if r.qrLoginOwner != nil {
 		return nil, ErrLoginKeyBusy
 	}
-	priv, pub, err := ltsm.GenerateKeyPair()
+	priv, pub, err := GenerateKeyPair()
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +233,7 @@ func (r *GoRunner) GenerateE2EESecret() (*SecretResult, error) {
 	return &SecretResult{Secret: secret, Pin: pin, PublicKeyHex: hex.EncodeToString(pub)}, nil
 }
 
-func (r *GoRunner) loginChannelLocked(serverPubB64 string) (*ltsm.Channel, error) {
+func (r *GoRunner) loginChannelLocked(serverPubB64 string) (*Channel, error) {
 	if len(r.loginPrivKey) != 32 {
 		return nil, errors.New("login key not initialized")
 	}
@@ -222,7 +242,7 @@ func (r *GoRunner) loginChannelLocked(serverPubB64 string) (*ltsm.Channel, error
 		return nil, err
 	}
 	serverPub, _ := base64.StdEncoding.DecodeString(normalized)
-	return ltsm.NewChannel(r.loginPrivKey, serverPub)
+	return NewChannel(r.loginPrivKey, serverPub)
 }
 
 // GenerateConfirmHash returns the base64 hash confirmE2EELogin sends.
@@ -282,7 +302,7 @@ func (r *GoRunner) LoginUnwrapKeyChain(serverPubB64, encryptedKeyChainB64 string
 			return nil, fmt.Errorf("keychain entry %d is malformed", i)
 		}
 		seen[k.rawKeyID] = true
-		if derived, err := ltsm.PublicKeyFromPrivate(k.privKey); err != nil || !bytes.Equal(derived, k.pubKey) {
+		if derived, err := PublicKeyFromPrivate(k.privKey); err != nil || !bytes.Equal(derived, k.pubKey) {
 			return nil, fmt.Errorf("keychain entry %d key pair mismatch", i)
 		}
 		keys = append(keys, UnwrappedKey{KeyID: r.putKey(k), Exported: encodeExportedKey(k), Version: k.version, RawKeyID: k.rawKeyID})
@@ -324,7 +344,7 @@ func (r *GoRunner) KeyGetPublic(keyID int) (string, error) {
 
 // KeyGenerate creates a fresh group key.
 func (r *GoRunner) KeyGenerate() (int, error) {
-	priv, pub, err := ltsm.GenerateKeyPair()
+	priv, pub, err := GenerateKeyPair()
 	if err != nil {
 		return 0, err
 	}
@@ -365,7 +385,7 @@ func (r *GoRunner) ChannelCreate(keyID int, peerPublicB64 string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	ch, err := ltsm.NewChannel(k.privKey, peerPub)
+	ch, err := NewChannel(k.privKey, peerPub)
 	if err != nil {
 		return 0, err
 	}
@@ -390,7 +410,7 @@ func (r *GoRunner) ChannelUnwrapGroupSharedKey(channelID int, encryptedSharedKey
 	if err != nil {
 		return 0, err
 	}
-	pub, err := ltsm.PublicKeyFromPrivate(priv)
+	pub, err := PublicKeyFromPrivate(priv)
 	if err != nil {
 		return 0, err
 	}
@@ -485,3 +505,100 @@ var errNoGoStorage = errors.New("LINE for Chrome key storage is not used by LEGY
 func (r *GoRunner) StorageInit(string, string, string) error { return errNoGoStorage }
 func (r *GoRunner) StorageDecrypt(string) (string, error)    { return "", errNoGoStorage }
 func (r *GoRunner) StorageEncrypt(string) (string, error)    { return "", errNoGoStorage }
+
+func generateLoginPIN() (string, error) {
+	const limit uint32 = 4_294_000_000 // floor(2^32 / 1e6) * 1e6 to avoid modulo bias
+	var nbuf [4]byte
+	for {
+		if _, err := rand.Read(nbuf[:]); err != nil {
+			return "", fmt.Errorf("failed to generate pin: %w", err)
+		}
+		n := binary.BigEndian.Uint32(nbuf[:])
+		if n < limit {
+			return fmt.Sprintf("%06d", n%1_000_000), nil
+		}
+	}
+}
+
+func normalizeServerPublicKeyB64(serverPubB64 string) (string, error) {
+	serverRaw, err := base64.StdEncoding.DecodeString(serverPubB64)
+	if err != nil {
+		return "", fmt.Errorf("invalid server public key: %w", err)
+	}
+	if len(serverRaw) < 32 {
+		return "", fmt.Errorf("invalid server public key length: %d", len(serverRaw))
+	}
+	if len(serverRaw) > 32 {
+		serverRaw = serverRaw[len(serverRaw)-32:]
+	}
+	return base64.StdEncoding.EncodeToString(serverRaw), nil
+}
+
+// NormalizePeerPublicKeyB64 accepts a peer public key in any common encoding
+// (standard base64, base64url, unpadded variants, or hex) and returns a
+// standard-base64-encoded 32-byte Curve25519 public key.
+func NormalizePeerPublicKeyB64(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("empty peer public key")
+	}
+
+	// Try each base64 variant in order.
+	encodings := []struct {
+		name string
+		enc  *base64.Encoding
+	}{
+		{"StdEncoding", base64.StdEncoding},
+		{"URLEncoding", base64.URLEncoding},
+		{"RawStdEncoding", base64.RawStdEncoding},
+		{"RawURLEncoding", base64.RawURLEncoding},
+	}
+
+	var decoded []byte
+	for _, e := range encodings {
+		if b, err := e.enc.DecodeString(raw); err == nil && len(b) > 0 {
+			decoded = b
+			break
+		}
+	}
+
+	// Fallback: try hex decoding.
+	if decoded == nil {
+		if b, err := hex.DecodeString(raw); err == nil && len(b) > 0 {
+			decoded = b
+		}
+	}
+
+	if decoded == nil {
+		preview := raw
+		if len(preview) > 8 {
+			preview = preview[:8]
+		}
+		return "", fmt.Errorf("cannot decode peer public key (starts with %q): tried base64 std/url/raw, hex", preview)
+	}
+
+	if len(decoded) < 32 {
+		return "", fmt.Errorf("peer public key too short: got %d bytes, need 32", len(decoded))
+	}
+	// If longer than 32 bytes (e.g. type-prefix byte), take the last 32.
+	if len(decoded) > 32 {
+		decoded = decoded[len(decoded)-32:]
+	}
+
+	return base64.StdEncoding.EncodeToString(decoded), nil
+}
+
+func buildLoginSecret(pin string, publicKey []byte) (string, error) {
+	if len(publicKey) != 32 {
+		return "", fmt.Errorf("invalid login public key length: got %d, want 32", len(publicKey))
+	}
+	aesKey := sha256.Sum256([]byte(pin))
+	block, err := aes.NewCipher(aesKey[:])
+	if err != nil {
+		return "", fmt.Errorf("failed to create aes cipher: %w", err)
+	}
+	secret := make([]byte, 32)
+	block.Encrypt(secret[:16], publicKey[:16])
+	block.Encrypt(secret[16:], publicKey[16:])
+	return base64.StdEncoding.EncodeToString(secret), nil
+}
