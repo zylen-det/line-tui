@@ -75,4 +75,5 @@ CLI usage and validation notes are in docs/CLI.md. PLAN.md is local and Git-igno
 - Prefer e2e: tests prove the built thing works (real binary/app/user flows), not that functions match expectations.
 - Delete tests whose scope duplicates e2e or each other.
 - Unit tests only for what e2e cannot reasonably cover (pure algorithms, edge parsing); state why.
+- Treat ad-hoc tests for minor UI/feature fixes as temporary: delete them once verified.
 - Expect total LOC to shrink when refactoring tests.
