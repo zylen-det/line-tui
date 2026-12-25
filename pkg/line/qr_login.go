@@ -204,10 +204,6 @@ type QRChallenge struct {
 	LongPollMaxCount    int
 }
 
-type qrSessionRequest struct {
-	AuthSessionID string `json:"authSessionId"`
-}
-
 // BeginQRLogin creates one fresh server session and retrieves its challenge.
 // It does not create the login curve key or regenerate expired challenges.
 func (c *Client) BeginQRLogin(ctx context.Context) (*QRChallenge, error) {

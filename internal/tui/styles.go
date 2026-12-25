@@ -26,7 +26,6 @@ var (
 	accentColor        = rgb{111, 202, 162}
 	warningColor       = rgb{231, 181, 85}
 	errorColor         = rgb{230, 106, 111}
-	offlineColor       = errorColor
 )
 
 // Sender accent palette (IDs 0..6, matching Telegram Android-style palette).

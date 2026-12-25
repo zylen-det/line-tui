@@ -283,29 +283,6 @@ func (c *Client) RefreshAccessTokenContext(ctx context.Context, refreshToken str
 	return c.legyRefreshAccessToken(ctx, refreshToken)
 }
 
-func parseTokenRefresh(body []byte) (*TokenV3IssueResult, error) {
-	var envelope struct {
-		TokenV3IssueResult
-		Data json.RawMessage `json:"data"`
-	}
-	if err := json.Unmarshal(body, &envelope); err != nil {
-		return nil, requestFailure("response_envelope", fmt.Errorf("failed to parse refresh response: %w", err))
-	}
-	res := envelope.TokenV3IssueResult
-	if data := bytes.TrimSpace(envelope.Data); len(data) > 0 && !bytes.Equal(data, []byte("null")) {
-		res = TokenV3IssueResult{}
-		if err := json.Unmarshal(data, &res); err != nil {
-			return nil, requestFailure("response_envelope", fmt.Errorf("failed to parse refresh response: %w", err))
-		}
-	}
-	// A success reply without an access token must not clear credentials; the
-	// caller keeps the saved session and reports the failure.
-	if res.AccessToken == "" {
-		return nil, requestFailure("response_envelope", errors.New("refresh response missing access token"))
-	}
-	return &res, nil
-}
-
 const OBSBaseURL = "https://obs.line-apps.com"
 
 // obsTypeFromSID maps the OBS SID to the correct "type" field in X-Obs-Params.

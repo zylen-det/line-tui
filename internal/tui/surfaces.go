@@ -15,11 +15,6 @@ import (
 	"github.com/zylen-det/line-tui/pkg/line"
 )
 
-type msgLineRow struct {
-	msgIdx int
-	text   string
-}
-
 func (m *AppModel) View() tea.View {
 	v := tea.NewView("")
 	v.AltScreen = true
