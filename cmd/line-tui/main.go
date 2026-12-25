@@ -40,6 +40,7 @@ func run() int {
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "line-tui — LINE terminal UI (LEGY-only, pure Go)\n\nUsage:\n  line-tui [flags]\n\nFlags:\n")
 		flag.PrintDefaults()
+		fmt.Fprintf(os.Stderr, "\nEnvironment:\n  LINE_TUI_IMAGE_PROTOCOL  Image protocol: auto (default), kitty, iterm2, halfblocks\n  LINE_TUI_IMAGE_QUALITY   Image quality: efficient, balanced (default), high, original\n")
 	}
 	flag.Parse()
 	if *showVersion {
@@ -69,6 +70,9 @@ func run() int {
 	mgr := session.NewManager(store)
 	mgr.LoginTransport = line.TransportLEGY
 	svc := backend.NewLineService(mgr, session.Lock)
+	if histDir, err := backend.DefaultHistoryDir(); err == nil {
+		svc.SetHistoryStore(backend.NewHistoryStore(histDir))
+	}
 
 	model := tui.NewAppModel(ctx, svc)
 	p := tea.NewProgram(model, tea.WithContext(ctx))

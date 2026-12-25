@@ -32,6 +32,7 @@ type Chat struct {
 	UnreadKnown   bool
 	IsActive      bool
 	AccentColorID int32
+	AvatarPath    string
 }
 
 type SendState uint8
@@ -59,11 +60,13 @@ type Message struct {
 	SenderAccentID int32
 	IsOutgoing     bool
 	SentAt         time.Time
-	Kind           string // text, image, video, audio, sticker, file, contact, location, post_notification, rich, flex, unreadable, unsupported
-	Text           string
-	FileName       string
-	FileSize       int64
-	ReplyToID      string
+	Kind             string // text, image, video, audio, sticker, file, contact, location, post_notification, rich, flex, unreadable, unsupported
+	Text             string
+	FileName         string
+	FileSize         int64
+	StickerPackageID string
+	StickerID        string
+	ReplyToID        string
 	Encrypted      bool
 	Status         string
 	Error          string
@@ -78,8 +81,19 @@ type Member struct {
 }
 
 type ChatDetails struct {
-	Chat    Chat
-	Members []Member
+	Chat     Chat
+	Members  []Member
+	Invitees []Member
+}
+
+type Contact struct {
+	MID  string
+	Name string
+}
+
+type Invitation struct {
+	ChatID string
+	Title  string
 }
 
 type HistoryPage struct {

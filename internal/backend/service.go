@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,18 +29,27 @@ type Service interface {
 	LoadHistory(ctx context.Context, chatID string, limit int) ([]Message, error)
 	LoadHistoryPage(ctx context.Context, chatID string, limit int, cursor string) (*HistoryPage, error)
 	LoadDetails(ctx context.Context, chatID string) (*ChatDetails, error)
+	ListContacts(ctx context.Context) ([]Contact, error)
+	ListInvites(ctx context.Context) ([]Invitation, error)
+	AcceptInvite(ctx context.Context, chatID string) error
+	RejectInvite(ctx context.Context, chatID string) error
 	SendText(ctx context.Context, chatID, text, replyToID string) (*Message, error)
 	SendFile(ctx context.Context, chatID, filePath, replyToID string) (*Message, error)
+	SendSticker(ctx context.Context, chatID, packageID, stickerID, replyToID string) (*Message, error)
 	React(ctx context.Context, chatID, messageID, reaction string, remove bool) error
 	Unsend(ctx context.Context, chatID, messageID string) error
 	MarkRead(ctx context.Context, chatID, messageID string) error
 	DownloadFile(ctx context.Context, chatID, messageID, destDir string) (string, error)
+	DownloadThumbnail(ctx context.Context, chatID, messageID string) ([]byte, error)
+	DownloadSticker(ctx context.Context, packageID, stickerID string) ([]byte, error)
+	DownloadAvatar(ctx context.Context, avatarPath string) ([]byte, error)
 	RunWatcher(ctx context.Context, emit func(WatchEvent)) error
 }
 
 type LineService struct {
-	manager *session.Manager
-	lockFn  func() (func(), error)
+	manager      *session.Manager
+	lockFn       func() (func(), error)
+	historyStore *HistoryStore
 
 	namesMu sync.RWMutex
 	names   map[string]string
@@ -56,6 +66,30 @@ func NewLineService(manager *session.Manager, lockFn func() (func(), error)) *Li
 		lockFn:  lockFn,
 		names:   make(map[string]string),
 	}
+}
+
+// SetHistoryStore attaches a local HistoryStore for persisting messages and
+// resolved contact names across restarts.
+func (s *LineService) SetHistoryStore(hs *HistoryStore) {
+	s.historyStore = hs
+}
+
+func (s *LineService) setSelfMID(mid string) {
+	if mid == "" {
+		return
+	}
+	var cached map[string]string
+	if s.historyStore != nil {
+		cached = s.historyStore.LoadNames(mid)
+	}
+	s.namesMu.Lock()
+	s.selfMID = mid
+	for k, v := range cached {
+		if k != "" && v != "" && s.names[k] == "" {
+			s.names[k] = v
+		}
+	}
+	s.namesMu.Unlock()
 }
 
 func (s *LineService) withLock(ctx context.Context, fn func() error) error {
@@ -97,9 +131,7 @@ func (s *LineService) HasSession(ctx context.Context) (bool, string, string, err
 		ok = true
 		mid = st.MID
 		name = st.Email
-		s.namesMu.Lock()
-		s.selfMID = st.MID
-		s.namesMu.Unlock()
+		s.setSelfMID(st.MID)
 		return nil
 	})
 	return ok, mid, name, err
@@ -138,8 +170,8 @@ func (s *LineService) StartQRLogin(ctx context.Context, emit func(AuthEvent)) er
 		if profile == nil {
 			return errors.New("QR login returned no completed profile")
 		}
+		s.setSelfMID(profile.Mid)
 		s.namesMu.Lock()
-		s.selfMID = profile.Mid
 		if profile.DisplayName != "" {
 			s.names[profile.Mid] = sanitizeText(profile.DisplayName)
 		}
@@ -173,8 +205,8 @@ func (s *LineService) LoginEmail(ctx context.Context, email, password string, re
 		if profile == nil {
 			return errors.New("email login returned no completed profile")
 		}
+		s.setSelfMID(profile.Mid)
 		s.namesMu.Lock()
-		s.selfMID = profile.Mid
 		if profile.DisplayName != "" {
 			s.names[profile.Mid] = sanitizeText(profile.DisplayName)
 		}
@@ -192,6 +224,7 @@ func (s *LineService) ListChats(ctx context.Context, includeInactive bool) ([]Ch
 			s.selfMID = st.MID
 			s.namesMu.Unlock()
 		}
+		mc, _ := messaging.New(s.manager)
 		seen := make(map[string]bool)
 		cursors := make(map[string]bool)
 		opts := line.MessageBoxesOptions{
@@ -225,7 +258,11 @@ func (s *LineService) ListChats(ctx context.Context, includeInactive bool) ([]Ch
 					ts, _ := m.CreatedTime.Int64()
 					updatedAt = max(updatedAt, ts)
 					if preview == "" {
-						preview = summarizeRawMessage(&m)
+						if mc != nil && m.Text == "" && len(m.Chunks) > 0 {
+							preview = summarizeDecodedMessage(mc.DecodeContext(ctx, box.ID, &m), &m)
+						} else {
+							preview = summarizeRawMessage(&m)
+						}
 					}
 				}
 				unread := 0
@@ -286,6 +323,7 @@ func (s *LineService) resolveChatNames(ctx context.Context, chats []Chat) error 
 		}
 	}
 	names := make(map[string]string)
+	avatarPaths := make(map[string]string)
 	for start := 0; start < len(direct); start += 100 {
 		batch := direct[start:min(start+100, len(direct))]
 		var resp *line.ContactsResponse
@@ -300,6 +338,9 @@ func (s *LineService) resolveChatNames(ctx context.Context, chats []Chat) error 
 				if name := sanitizeText(w.Contact.EffectiveDisplayName()); name != "" {
 					names[id] = name
 				}
+				if w.Contact.PicturePath != "" {
+					avatarPaths[id] = w.Contact.PicturePath
+				}
 			}
 		}
 	}
@@ -313,6 +354,9 @@ func (s *LineService) resolveChatNames(ctx context.Context, chats []Chat) error 
 			return
 		}); err == nil && bp != nil && bp.DisplayName != "" {
 			names[id] = sanitizeText(bp.DisplayName)
+			if bp.PicturePath != "" && avatarPaths[id] == "" {
+				avatarPaths[id] = bp.PicturePath
+			}
 		}
 	}
 	for start := 0; start < len(groups); start += 20 {
@@ -328,6 +372,9 @@ func (s *LineService) resolveChatNames(ctx context.Context, chats []Chat) error 
 			for _, ch := range resp.Chats {
 				if name := sanitizeText(ch.ChatName); name != "" {
 					names[ch.ChatMid] = name
+				}
+				if ch.PicturePath != "" {
+					avatarPaths[ch.ChatMid] = ch.PicturePath
 				}
 			}
 		}
@@ -373,12 +420,18 @@ func (s *LineService) resolveChatNames(ctx context.Context, chats []Chat) error 
 		}
 	}
 	s.namesMu.Unlock()
+	if s.historyStore != nil {
+		s.historyStore.SaveNames(s.getSelfMID(), names)
+	}
 
 	for i := range chats {
 		if n := names[chats[i].ID]; n != "" {
 			chats[i].Title = n
 		} else {
 			chats[i].Title = chats[i].ID
+		}
+		if p := avatarPaths[chats[i].ID]; p != "" {
+			chats[i].AvatarPath = p
 		}
 	}
 	return nil
@@ -395,6 +448,9 @@ func (s *LineService) LoadHistory(ctx context.Context, chatID string, limit int)
 func (s *LineService) LoadHistoryPage(ctx context.Context, chatID string, limit int, cursor string) (*HistoryPage, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 100
+	}
+	if strings.HasPrefix(cursor, "local:") {
+		return s.loadLocalHistoryPage(chatID, limit, strings.TrimPrefix(cursor, "local:")), nil
 	}
 	var pageOut *HistoryPage
 	err := s.withLock(ctx, func() error {
@@ -424,6 +480,10 @@ func (s *LineService) LoadHistoryPage(ctx context.Context, chatID string, limit 
 			rawMsgs = hp.Messages
 			nextCursor = hp.NextCursor
 			exhausted = hp.Exhausted || hp.NextCursor == ""
+			if (cursor == "" && len(rawMsgs) < limit) || (cursor != "" && len(rawMsgs) < min(limit, 99)) {
+				exhausted = true
+				nextCursor = ""
+			}
 		}
 
 		out := make([]Message, 0, len(rawMsgs))
@@ -445,13 +505,28 @@ func (s *LineService) LoadHistoryPage(ctx context.Context, chatID string, limit 
 				}
 			}
 		}
-		// Sort oldest -> newest for conversation display.
-		sort.SliceStable(out, func(i, j int) bool {
-			if !out[i].SentAt.Equal(out[j].SentAt) {
-				return out[i].SentAt.Before(out[j].SentAt)
+		sortMessagesChrono(out)
+
+		if s.historyStore != nil {
+			all := s.historyStore.UpsertMessages(s.getSelfMID(), chatID, out)
+			if cursor == "" {
+				start := max(0, len(all)-limit)
+				out = append([]Message(nil), all[start:]...)
+				if exhausted && start > 0 && len(out) > 0 {
+					nextCursor = "local:" + out[0].ID
+					exhausted = false
+				}
+			} else if exhausted && len(out) > 0 {
+				for i, m := range all {
+					if m.ID == out[0].ID && i > 0 {
+						nextCursor = "local:" + out[0].ID
+						exhausted = false
+						break
+					}
+				}
 			}
-			return out[i].ID < out[j].ID
-		})
+		}
+
 		pageOut = &HistoryPage{
 			Messages:   out,
 			NextCursor: nextCursor,
@@ -460,6 +535,36 @@ func (s *LineService) LoadHistoryPage(ctx context.Context, chatID string, limit 
 		return nil
 	})
 	return pageOut, err
+}
+
+func (s *LineService) loadLocalHistoryPage(chatID string, limit int, anchorID string) *HistoryPage {
+	if s.historyStore == nil || anchorID == "" {
+		return &HistoryPage{Exhausted: true}
+	}
+	all := s.historyStore.LoadMessages(s.getSelfMID(), chatID)
+	end := -1
+	for i, m := range all {
+		if m.ID == anchorID {
+			end = i
+			break
+		}
+	}
+	if end <= 0 {
+		return &HistoryPage{Exhausted: true}
+	}
+	start := max(0, end-limit)
+	msgs := append([]Message(nil), all[start:end]...)
+	var nextCursor string
+	exhausted := true
+	if start > 0 && len(msgs) > 0 {
+		nextCursor = "local:" + msgs[0].ID
+		exhausted = false
+	}
+	return &HistoryPage{
+		Messages:   msgs,
+		NextCursor: nextCursor,
+		Exhausted:  exhausted,
+	}
 }
 
 func (s *LineService) LoadDetails(ctx context.Context, chatID string) (*ChatDetails, error) {
@@ -473,6 +578,7 @@ func (s *LineService) LoadDetails(ctx context.Context, chatID string) (*ChatDeta
 			AccentColorID: AccentIDForMID(chatID),
 		}
 		var members []Member
+		var invitees []Member
 		switch ch.Kind {
 		case ChatGroup:
 			var resp *line.GetChatsResponse
@@ -488,14 +594,27 @@ func (s *LineService) LoadDetails(ctx context.Context, chatID string) (*ChatDeta
 					ch.Title = sanitizeText(gc.ChatName)
 				}
 				if gc.Extra.GroupExtra != nil {
-					var mids []string
+					var mids, invMids, lookup []string
 					for mid := range gc.Extra.GroupExtra.MemberMids {
 						mids = append(mids, mid)
+						lookup = append(lookup, mid)
 					}
-					s.lookupContactNames(ctx, mids)
+					for mid := range gc.Extra.GroupExtra.InviteeMids {
+						invMids = append(invMids, mid)
+						lookup = append(lookup, mid)
+					}
+					s.lookupContactNames(ctx, lookup)
 					sort.Strings(mids)
 					for _, mid := range mids {
 						members = append(members, Member{
+							MID:       mid,
+							Name:      s.lookupCachedName(mid),
+							IsCurrent: mid == self,
+						})
+					}
+					sort.Strings(invMids)
+					for _, mid := range invMids {
+						invitees = append(invitees, Member{
 							MID:       mid,
 							Name:      s.lookupCachedName(mid),
 							IsCurrent: mid == self,
@@ -530,10 +649,90 @@ func (s *LineService) LoadDetails(ctx context.Context, chatID string) (*ChatDeta
 			ch.Title = s.lookupCachedName(chatID)
 			members = []Member{{MID: chatID, Name: ch.Title}}
 		}
-		details = &ChatDetails{Chat: ch, Members: members}
+		details = &ChatDetails{Chat: ch, Members: members, Invitees: invitees}
 		return nil
 	})
 	return details, err
+}
+
+func (s *LineService) ListContacts(ctx context.Context) ([]Contact, error) {
+	var contacts []Contact
+	err := s.withLock(ctx, func() error {
+		var mids []string
+		if err := s.manager.DoContext(ctx, func(api session.API) (err error) {
+			mids, err = api.GetAllContactIdsContext(ctx)
+			return
+		}); err != nil {
+			return err
+		}
+		if len(mids) == 0 {
+			return nil
+		}
+		s.lookupContactNames(ctx, mids)
+		contacts = make([]Contact, 0, len(mids))
+		for _, mid := range mids {
+			contacts = append(contacts, Contact{
+				MID:  mid,
+				Name: s.lookupCachedName(mid),
+			})
+		}
+		sort.SliceStable(contacts, func(i, j int) bool {
+			return strings.ToLower(contacts[i].Name) < strings.ToLower(contacts[j].Name)
+		})
+		return nil
+	})
+	return contacts, err
+}
+
+func (s *LineService) ListInvites(ctx context.Context) ([]Invitation, error) {
+	var invites []Invitation
+	err := s.withLock(ctx, func() error {
+		mids, err := messaging.PendingInvitationsContext(ctx, s.manager)
+		if err != nil {
+			return err
+		}
+		if len(mids) == 0 {
+			return nil
+		}
+		names := make(map[string]string)
+		for start := 0; start < len(mids); start += 20 {
+			batch := mids[start:min(start+20, len(mids))]
+			var resp *line.GetChatsResponse
+			if err := s.manager.DoContext(ctx, func(api session.API) (err error) {
+				resp, err = api.GetChatsContext(ctx, batch, false, false)
+				return
+			}); err == nil && resp != nil {
+				for _, ch := range resp.Chats {
+					if n := sanitizeText(ch.ChatName); n != "" {
+						names[ch.ChatMid] = n
+					}
+				}
+			}
+		}
+		for _, id := range mids {
+			title := names[id]
+			if title == "" {
+				title = id
+			}
+			invites = append(invites, Invitation{ChatID: id, Title: title})
+		}
+		return nil
+	})
+	return invites, err
+}
+
+func (s *LineService) AcceptInvite(ctx context.Context, chatID string) error {
+	return s.withLock(ctx, func() error {
+		_, err := messaging.AcceptInvitationContext(ctx, s.manager, chatID)
+		return err
+	})
+}
+
+func (s *LineService) RejectInvite(ctx context.Context, chatID string) error {
+	return s.withLock(ctx, func() error {
+		_, err := messaging.RejectInvitationContext(ctx, s.manager, chatID)
+		return err
+	})
 }
 
 func (s *LineService) SendText(ctx context.Context, chatID, text, replyToID string) (*Message, error) {
@@ -561,6 +760,9 @@ func (s *LineService) SendText(ctx context.Context, chatID, text, replyToID stri
 			ReplyToID:      replyToID,
 			SendState:      SendSucceeded,
 			Status:         "ok",
+		}
+		if s.historyStore != nil {
+			s.historyStore.UpsertMessages(self, chatID, []Message{*sent})
 		}
 		return nil
 	})
@@ -593,11 +795,39 @@ func (s *LineService) SendFile(ctx context.Context, chatID, filePath, replyToID 
 		if err != nil {
 			return err
 		}
+		self := s.getSelfMID()
+		if isImageExt(name) {
+			if prepared, imgErr := messaging.PrepareImage(ctx, att); imgErr == nil {
+				res, err := mc.SendImageWithOptionsContext(ctx, chatID, *prepared, replyToID, messaging.SendOptions{AllowPlaintext: true})
+				if err != nil {
+					return err
+				}
+				sent = &Message{
+					ID:             res.ID,
+					ChatID:         chatID,
+					SenderMID:      self,
+					SenderName:     "You",
+					SenderAccentID: AccentIDForMID(self),
+					IsOutgoing:     true,
+					SentAt:         time.Now(),
+					Kind:           "image",
+					FileName:       name,
+					FileSize:       int64(len(data)),
+					Text:           "[Photo]",
+					ReplyToID:      replyToID,
+					SendState:      SendSucceeded,
+					Status:         "ok",
+				}
+				if s.historyStore != nil {
+					s.historyStore.UpsertMessages(self, chatID, []Message{*sent})
+				}
+				return nil
+			}
+		}
 		res, err := mc.SendFileWithOptionsContext(ctx, chatID, att, replyToID, messaging.SendOptions{AllowPlaintext: true})
 		if err != nil {
 			return err
 		}
-		self := s.getSelfMID()
 		sent = &Message{
 			ID:             res.ID,
 			ChatID:         chatID,
@@ -613,6 +843,45 @@ func (s *LineService) SendFile(ctx context.Context, chatID, filePath, replyToID 
 			ReplyToID:      replyToID,
 			SendState:      SendSucceeded,
 			Status:         "ok",
+		}
+		if s.historyStore != nil {
+			s.historyStore.UpsertMessages(self, chatID, []Message{*sent})
+		}
+		return nil
+	})
+	return sent, err
+}
+
+func (s *LineService) SendSticker(ctx context.Context, chatID, packageID, stickerID, replyToID string) (*Message, error) {
+	var sent *Message
+	err := s.withLock(ctx, func() error {
+		mc, err := messaging.New(s.manager)
+		if err != nil {
+			return err
+		}
+		res, err := mc.SendStickerContext(ctx, chatID, packageID, stickerID, replyToID)
+		if err != nil {
+			return err
+		}
+		self := s.getSelfMID()
+		sent = &Message{
+			ID:               res.ID,
+			ChatID:           chatID,
+			SenderMID:        self,
+			SenderName:       "You",
+			SenderAccentID:   AccentIDForMID(self),
+			IsOutgoing:       true,
+			SentAt:           time.Now(),
+			Kind:             "sticker",
+			Text:             "[Sticker]",
+			StickerPackageID: packageID,
+			StickerID:        stickerID,
+			ReplyToID:        replyToID,
+			SendState:        SendSucceeded,
+			Status:           "ok",
+		}
+		if s.historyStore != nil {
+			s.historyStore.UpsertMessages(self, chatID, []Message{*sent})
 		}
 		return nil
 	})
@@ -637,6 +906,9 @@ func (s *LineService) Unsend(ctx context.Context, chatID, messageID string) erro
 			return err
 		}
 		_, err = mc.UnsendContext(ctx, chatID, messageID)
+		if err == nil && s.historyStore != nil {
+			s.historyStore.DeleteMessage(s.getSelfMID(), chatID, messageID)
+		}
 		return err
 	})
 }
@@ -675,12 +947,91 @@ func (s *LineService) DownloadFile(ctx context.Context, chatID, messageID, destD
 	return outPath, err
 }
 
+// DownloadThumbnail fetches an image thumbnail into memory, preferring LINE's
+// preview variant for unencrypted images and preserving full E2EE decryption
+// for Letter Sealing images.
+func (s *LineService) DownloadThumbnail(ctx context.Context, chatID, messageID string) ([]byte, error) {
+	var data []byte
+	err := s.withLock(ctx, func() error {
+		mc, err := messaging.New(s.manager)
+		if err != nil {
+			return err
+		}
+		data, err = mc.DownloadFileWithOptions(ctx, chatID, messageID, messaging.DownloadOptions{Thumbnail: true})
+		return err
+	})
+	return data, err
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// DownloadAvatar fetches a LINE user/group avatar preview from profile.line-scdn.net.
+func (s *LineService) DownloadAvatar(ctx context.Context, avatarPath string) ([]byte, error) {
+	if !strings.HasPrefix(avatarPath, "/") || strings.Contains(avatarPath, "..") || strings.ContainsAny(avatarPath, "?# \r\n") {
+		return nil, errors.New("invalid avatar path")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	url := "https://profile.line-scdn.net" + avatarPath + "/preview"
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("avatar CDN returned HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+}
+func (s *LineService) DownloadSticker(ctx context.Context, packageID, stickerID string) ([]byte, error) {
+	if !isDigits(stickerID) {
+		return nil, errors.New("invalid sticker ID")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	url := fmt.Sprintf("https://stickershop.line-scdn.net/stickershop/v1/sticker/%s/android/sticker.png", stickerID)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("sticker CDN returned HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 5<<20))
+}
+
 func (s *LineService) RunWatcher(ctx context.Context, emit func(WatchEvent)) error {
 	w := &events.Watcher{
 		Manager: s.manager,
 		Lock:    s.lockFn,
 		Out:     io.Discard,
 		Err:     io.Discard,
+		OnStatus: func(online bool) {
+			if online {
+				emit(WatchEvent{Kind: "connection", Connection: ConnectionOnline})
+			} else {
+				emit(WatchEvent{Kind: "connection", Connection: ConnectionReconnecting})
+			}
+		},
 		Emit: func(ctx context.Context, ev *events.Event) (bool, error) {
 			if ev == nil {
 				return false, nil
@@ -696,6 +1047,9 @@ func (s *LineService) RunWatcher(ctx context.Context, emit func(WatchEvent)) err
 				if bm.SenderName == "" && bm.SenderMID != "" {
 					s.lookupContactNames(ctx, []string{bm.SenderMID})
 					bm.SenderName = s.lookupCachedName(bm.SenderMID)
+				}
+				if s.historyStore != nil {
+					s.historyStore.UpsertMessages(s.getSelfMID(), ev.ChatID, []Message{bm})
 				}
 				we.Message = &bm
 			}
@@ -717,7 +1071,7 @@ func (s *LineService) getSelfMID() string {
 	return s.selfMID
 }
 
-func (s *LineService) lookupCachedName(mid string) string {
+func (s *LineService) cachedName(mid string) string {
 	if mid == "" {
 		return ""
 	}
@@ -727,7 +1081,11 @@ func (s *LineService) lookupCachedName(mid string) string {
 	s.namesMu.RLock()
 	n := s.names[mid]
 	s.namesMu.RUnlock()
-	if n != "" {
+	return n
+}
+
+func (s *LineService) lookupCachedName(mid string) string {
+	if n := s.cachedName(mid); n != "" {
 		return n
 	}
 	return mid
@@ -752,13 +1110,18 @@ func (s *LineService) lookupContactNames(ctx context.Context, mids []string) {
 			resp, err = api.GetContactsV2Context(ctx, batch)
 			return
 		}); err == nil && resp != nil {
+			resolved := make(map[string]string)
 			s.namesMu.Lock()
 			for id, w := range resp.Contacts {
 				if n := sanitizeText(w.Contact.EffectiveDisplayName()); n != "" {
 					s.names[id] = n
+					resolved[id] = n
 				}
 			}
 			s.namesMu.Unlock()
+			if s.historyStore != nil && len(resolved) > 0 {
+				s.historyStore.SaveNames(s.getSelfMID(), resolved)
+			}
 		}
 	}
 }
@@ -771,7 +1134,7 @@ func (s *LineService) convertMessage(chatID string, m messaging.Message) Message
 	}
 	self := s.getSelfMID()
 	isOut := self != "" && m.From == self
-	senderName := s.lookupCachedName(m.From)
+	senderName := s.cachedName(m.From)
 	if isOut {
 		senderName = "You"
 	}
@@ -846,19 +1209,27 @@ func (s *LineService) convertMessage(chatID string, m messaging.Message) Message
 		sort.Slice(reactions, func(i, j int) bool { return reactions[i].Type < reactions[j].Type })
 	}
 
+	var stickerPkgID, stickerID string
+	if m.Content.Sticker != nil {
+		stickerPkgID = m.Content.Sticker.PackageID
+		stickerID = m.Content.Sticker.ID
+	}
+
 	return Message{
-		ID:             m.ID,
-		ChatID:         chatID,
-		SenderMID:      m.From,
-		SenderName:     senderName,
-		SenderAccentID: AccentIDForMID(m.From),
-		IsOutgoing:     isOut,
-		SentAt:         sentAt,
-		Kind:           kind,
-		Text:           sanitizeText(text),
-		FileName:       sanitizeText(m.FileName),
-		FileSize:       fileSize,
-		ReplyToID:      m.ReplyTo,
+		ID:               m.ID,
+		ChatID:           chatID,
+		SenderMID:        m.From,
+		SenderName:       senderName,
+		SenderAccentID:   AccentIDForMID(m.From),
+		IsOutgoing:       isOut,
+		SentAt:           sentAt,
+		Kind:             kind,
+		Text:             sanitizeText(text),
+		FileName:         sanitizeText(m.FileName),
+		FileSize:         fileSize,
+		StickerPackageID: stickerPkgID,
+		StickerID:        stickerID,
+		ReplyToID:        m.ReplyTo,
 		Encrypted:      m.Encrypted,
 		Status:         m.Status,
 		Error:          m.Error,
@@ -879,6 +1250,41 @@ func chatKindFromID(id string) ChatKind {
 	default:
 		return ChatDirect
 	}
+}
+
+func isImageExt(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif":
+		return true
+	default:
+		return false
+	}
+}
+
+func summarizeDecodedMessage(decoded messaging.Message, raw *line.Message) string {
+	if decoded.Text != "" {
+		return sanitizeText(decoded.Text)
+	}
+	switch decoded.Content.Kind {
+	case "image":
+		return "[Photo]"
+	case "video":
+		return "[Video]"
+	case "audio":
+		return "[Audio]"
+	case "sticker":
+		return "[Sticker]"
+	case "file":
+		if decoded.FileName != "" {
+			return "[File: " + sanitizeText(decoded.FileName) + "]"
+		}
+		return "[File]"
+	case "location":
+		return "[Location]"
+	case "contact":
+		return "[Contact]"
+	}
+	return summarizeRawMessage(raw)
 }
 
 func summarizeRawMessage(m *line.Message) string {
