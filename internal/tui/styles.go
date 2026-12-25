@@ -15,17 +15,17 @@ type rgb struct {
 	r, g, b uint8
 }
 
-// Palette matching telegram-tui's exact visual theme.
+// LINE dark theme palette (anchored on LINE brand green #06C755).
 var (
-	panelColor         = rgb{21, 24, 28}
-	selectedColor      = rgb{38, 48, 55}
-	borderColor        = rgb{92, 103, 111}
-	focusedBorderColor = rgb{73, 176, 196}
-	textColor          = rgb{225, 230, 232}
-	mutedTextColor     = rgb{145, 155, 160}
-	accentColor        = rgb{111, 202, 162}
-	warningColor       = rgb{231, 181, 85}
-	errorColor         = rgb{230, 106, 111}
+	panelColor         = rgb{20, 24, 22}
+	selectedColor      = rgb{28, 54, 40}
+	borderColor        = rgb{78, 92, 84}
+	focusedBorderColor = rgb{6, 199, 85}
+	textColor          = rgb{232, 237, 234}
+	mutedTextColor     = rgb{142, 156, 148}
+	accentColor        = rgb{6, 199, 85}
+	warningColor       = rgb{235, 188, 78}
+	errorColor         = rgb{235, 95, 105}
 )
 
 // Sender accent palette (IDs 0..6, matching Telegram Android-style palette).
