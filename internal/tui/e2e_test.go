@@ -338,10 +338,10 @@ func typeText(tm *teatest.TestModel, s string) {
 }
 
 type termScreen struct {
-	w, h           int
-	grid           [][]rune
-	row, col       int
-	saveR, saveC   int
+	w, h         int
+	grid         [][]rune
+	row, col     int
+	saveR, saveC int
 }
 
 func newTermScreen(w, h int) *termScreen {

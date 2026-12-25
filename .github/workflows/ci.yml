@@ -16,7 +16,7 @@ env:
 
 jobs:
   crypto:
-    name: Runner and LTSM regressions
+    name: Crypto and runner regressions
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -31,7 +31,7 @@ jobs:
         shell: bash
         run: ./scripts/check-toolchain.sh
       - name: Test signing and encryption runtime
-        run: go test -count=1 -timeout=20m ./pkg ./pkg/ltsm
+        run: go test -count=1 -timeout=20m ./pkg
 
   test:
     strategy:

@@ -118,6 +118,7 @@ func TestFileStore_PathResolutionAndManagerPrepare(t *testing.T) {
 	t.Setenv("LINE_TUI_STATE", "")
 	t.Setenv("XDG_STATE_HOME", "")
 	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp) // os.UserHomeDir on Windows
 	got, err := DefaultFileStorePath()
 	if err != nil {
 		t.Fatalf("DefaultFileStorePath() failed: %v", err)
