@@ -71,7 +71,11 @@ type RichContent struct {
 }
 
 func contentKind(t int) string {
-	if name, ok := map[int]string{0: "text", 1: "image", 2: "video", 3: "audio", 7: "sticker", 13: "contact", 14: "file", 15: "location", 16: "post_notification", 17: "rich", 22: "flex"}[t]; ok {
+	if name, ok := map[int]string{
+		0: "text", 1: "image", 2: "video", 3: "audio", 6: "call", 7: "sticker",
+		12: "gift", 13: "contact", 14: "file", 15: "location",
+		16: "post_notification", 17: "rich", 18: "system", 22: "flex",
+	}[t]; ok {
 		return name
 	}
 	return "unsupported"
@@ -81,6 +85,9 @@ func decodeContent(chat string, msg *line.Message, encrypted bool, payload strin
 	c := Content{Kind: contentKind(msg.ContentType), Status: "ok"}
 	if c.Kind == "unsupported" {
 		c.Status = "unsupported"
+		if !encrypted && msg.ContentMetadata["ALT_TEXT"] != "" {
+			c.Rich, _ = decodeRich(msg.ContentMetadata["ALT_TEXT"], "")
+		}
 		return c
 	}
 	if msg.ContentType == 16 {

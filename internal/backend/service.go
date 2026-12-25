@@ -1224,6 +1224,9 @@ func (s *LineService) convertMessage(chatID string, m messaging.Message) Message
 		kind = "text"
 	}
 	text := m.Text
+	if text == "" && m.Content.Rich != nil && m.Content.Rich.AltText != "" {
+		text = m.Content.Rich.AltText
+	}
 	if (m.Status == "decryption_failed" || m.Content.Status == "decryption_failed") && text == "" {
 		kind = "unreadable"
 		text = "[Unreadable E2EE message]"
@@ -1247,8 +1250,18 @@ func (s *LineService) convertMessage(chatID string, m messaging.Message) Message
 			text = "[Location]"
 		case "contact":
 			text = "[Contact]"
+		case "call":
+			text = "[Call]"
+		case "gift":
+			text = "[Gift]"
+		case "system":
+			text = "[System notice]"
 		case "unsupported":
-			text = "[Unsupported message]"
+			if m.ContentType != 0 {
+				text = fmt.Sprintf("[Unsupported (type %d)]", m.ContentType)
+			} else {
+				text = "[Unsupported message]"
+			}
 		default:
 			if kind != "" && kind != "text" {
 				text = "[" + kind + "]"
@@ -1364,6 +1377,15 @@ func summarizeDecodedMessage(decoded messaging.Message, raw *line.Message) strin
 		return "[Location]"
 	case "contact":
 		return "[Contact]"
+	case "call":
+		return "[Call]"
+	case "gift":
+		return "[Gift]"
+	case "system":
+		return "[System notice]"
+	}
+	if decoded.Content.Rich != nil && decoded.Content.Rich.AltText != "" {
+		return sanitizeText(decoded.Content.Rich.AltText)
 	}
 	return summarizeRawMessage(raw)
 }
@@ -1382,8 +1404,12 @@ func summarizeRawMessage(m *line.Message) string {
 		return "[Video]"
 	case 3:
 		return "[Audio]"
+	case 6:
+		return "[Call]"
 	case 7:
 		return "[Sticker]"
+	case 12:
+		return "[Gift]"
 	case 14:
 		if fn := m.ContentMetadata["FILE_NAME"]; fn != "" {
 			return "[File: " + sanitizeText(fn) + "]"
@@ -1391,7 +1417,12 @@ func summarizeRawMessage(m *line.Message) string {
 		return "[File]"
 	case 15:
 		return "[Location]"
+	case 18:
+		return "[System notice]"
 	default:
+		if alt := m.ContentMetadata["ALT_TEXT"]; alt != "" {
+			return sanitizeText(alt)
+		}
 		if len(m.Chunks) > 0 {
 			return "[Encrypted message]"
 		}
