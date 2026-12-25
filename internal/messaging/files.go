@@ -42,6 +42,9 @@ func IsDownloadableMessage(m Message) bool {
 type DownloadOptions struct {
 	// Preview selects the 1-based album preview thumbnail index when set.
 	Preview *int
+	// Thumbnail prefers a smaller preview variant when supported by LINE
+	// without bypassing E2EE decryption.
+	Thumbnail bool
 }
 
 func attachmentSID(contentType int) string {
@@ -245,6 +248,9 @@ func (c *Client) DownloadFileWithOptions(ctx context.Context, chat, id string, o
 		}
 		if json.Unmarshal([]byte(msg.ContentMetadata["MEDIA_CONTENT_INFO"]), &info) == nil && info.Category == "original" {
 			obsOpts.TID = "original"
+		}
+		if opts.Thumbnail && msg.ContentType == 1 {
+			obsOpts.TID = "preview"
 		}
 	}
 	var data []byte

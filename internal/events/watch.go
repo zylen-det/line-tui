@@ -35,7 +35,8 @@ type Watcher struct {
 	// reports whether the event was shown; hidden events still advance the
 	// resume position but do not count toward Limit. It runs under the session
 	// lock and may make read requests through Manager.
-	Emit func(context.Context, *Event) (bool, error)
+	Emit     func(context.Context, *Event) (bool, error)
+	OnStatus func(online bool)
 	// Hooks keep reconnection and cancellation tests independent of wall time.
 	ProbeInterval time.Duration
 	Wait          func(context.Context, time.Duration) error
@@ -159,6 +160,9 @@ func (w *Watcher) Run(ctx context.Context) error {
 			if err := w.retry(ctx, backoff); err != nil {
 				return err
 			}
+			if w.OnStatus != nil {
+				w.OnStatus(false)
+			}
 			backoff = min(backoff*2, 30*time.Second)
 			continue
 		}
@@ -175,9 +179,18 @@ func (w *Watcher) Run(ctx context.Context) error {
 			switch kind {
 			case line.SSEEventOpen:
 				opened = true
+				if w.OnStatus != nil {
+					w.OnStatus(true)
+				}
 				return
 			case line.SSEEventPing, "connInfoRevision":
 				recoveredStreamToken = ""
+				if !opened {
+					opened = true
+					if w.OnStatus != nil {
+						w.OnStatus(true)
+					}
+				}
 				return
 			case line.SSEEventReconnect:
 				reconnecting = true

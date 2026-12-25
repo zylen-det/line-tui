@@ -332,6 +332,91 @@ func (c *Client) SendFileWithOptionsContext(ctx context.Context, chat string, fi
 	return c.send(ctx, chat, "", replyTo, &file, nil, nil, options)
 }
 
+func isNumericID(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// SendStickerContext sends a LINE sticker (ContentType 7) with single-attempt
+// request sequence persistence.
+func (c *Client) SendStickerContext(ctx context.Context, chat, packageID, stickerID, replyTo string) (result *SendResult, resultErr error) {
+	op := &fault.Mutation{Action: "send", Outcome: fault.NotAttempted}
+	stage := "validation"
+	defer func() { resultErr = mutationFailure(op, stage, resultErr) }()
+	if err := ValidateChatID(chat); err != nil {
+		return nil, err
+	}
+	if !isNumericID(packageID) || !isNumericID(stickerID) {
+		return nil, errors.New("sticker packageID and stickerID must be non-empty digits")
+	}
+	if replyTo != "" {
+		if err := ValidateMessageID(replyTo); err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	op.ChatID = chat
+	if replyTo != "" {
+		stage = "lookup"
+		if _, err := c.findMessage(ctx, chat, replyTo); err != nil {
+			return nil, err
+		}
+	}
+	stage = "persist_sequence"
+	seq, err := c.Session.ReserveSequence()
+	if err != nil {
+		return nil, err
+	}
+	op.RequestSequence = &seq
+	now := c.Session.Now().UnixMilli()
+	msg := &line.Message{
+		ID:          fmt.Sprintf("local-%d", now),
+		From:        c.state.MID,
+		To:          chat,
+		ToType:      toType(chat),
+		CreatedTime: json.Number(strconv.FormatInt(now, 10)),
+		ContentType: 7,
+		ContentMetadata: map[string]string{
+			"STKPKGID": packageID,
+			"STKID":    stickerID,
+			"STKVER":   "1",
+		},
+	}
+	if replyTo != "" {
+		msg.RelatedMessageID = replyTo
+		msg.MessageRelationType = 3
+		msg.RelatedMessageServiceCode = 1
+	}
+	var sent *line.Message
+	stage = "send"
+	err = c.attempt(ctx, op, stage, true, func(api session.API) error {
+		var sendErr error
+		sent, sendErr = api.SendMessageContext(ctx, seq, msg)
+		return sendErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	if sent == nil || sent.ID == "" {
+		return nil, errors.New("LINE returned no sent message ID")
+	}
+	return &SendResult{
+		ID:              sent.ID,
+		ChatID:          chat,
+		Encrypted:       false,
+		RequestSequence: seq,
+	}, nil
+}
+
 func (c *Client) send(ctx context.Context, chat, text, replyTo string, file *Attachment, mentions []Mention, image *PreparedImage, options SendOptions) (result *SendResult, resultErr error) {
 	op := &fault.Mutation{Action: "send", Outcome: fault.NotAttempted}
 	stage := "validation"

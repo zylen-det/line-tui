@@ -1140,7 +1140,7 @@ func (c *Client) downloadOBSWithServiceAndSIDOptions(ctx context.Context, servic
 		if err == nil {
 			var data []byte
 			data, err = c.downloadOBSObject(ctx, obsURL, obsToken, messageID, opts.MaxBytes)
-			if err != nil && opts.TID == "original" && isOBSHTTPStatus(err, http.StatusNotFound) {
+			if err != nil && (opts.TID == "original" || opts.TID == "preview") && isOBSHTTPStatus(err, http.StatusNotFound) {
 				data, err = c.downloadOBSObject(ctx, objectInfoURL, obsToken, messageID, opts.MaxBytes)
 			}
 			if err == nil {

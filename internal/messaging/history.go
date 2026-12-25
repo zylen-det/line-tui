@@ -179,8 +179,10 @@ func (c *Client) historyPage(ctx context.Context, chat string, limit int, token 
 	result := make([]*line.Message, 0, len(raw))
 	seen := make(map[string]*line.Message)
 	var anchorID uint64
+	var anchorDeliv int64
 	if cursor != nil {
 		anchorID, _ = strconv.ParseUint(cursor.MessageID, 10, 64)
+		anchorDeliv, _ = strconv.ParseInt(cursor.DeliveredTime, 10, 64)
 	}
 	for _, msg := range raw {
 		if !c.messageInChat(chat, msg) {
@@ -191,14 +193,19 @@ func (c *Client) historyPage(ctx context.Context, chat string, limit int, token 
 			return badPage()
 		}
 		if cursor != nil {
-			if id > anchorID {
-				return badPage()
-			}
-			if id == anchorID {
+			if msg.ID == cursor.MessageID {
 				if msg.DeliveredTime.String() != cursor.DeliveredTime {
 					return badPage()
 				}
 				continue
+			}
+			deliv, delivErr := msg.DeliveredTime.Int64()
+			if delivErr == nil && anchorDeliv > 0 {
+				if deliv > anchorDeliv || (deliv == anchorDeliv && id > anchorID) {
+					return badPage()
+				}
+			} else if id > anchorID {
+				return badPage()
 			}
 		}
 		if previous, ok := seen[msg.ID]; ok {
@@ -211,6 +218,11 @@ func (c *Client) historyPage(ctx context.Context, chat string, limit int, token 
 		result = append(result, msg)
 	}
 	sort.Slice(result, func(i, j int) bool {
+		da, errA := result[i].DeliveredTime.Int64()
+		db, errB := result[j].DeliveredTime.Int64()
+		if errA == nil && errB == nil && da != db {
+			return da > db
+		}
 		a, _ := strconv.ParseUint(result[i].ID, 10, 64)
 		b, _ := strconv.ParseUint(result[j].ID, 10, 64)
 		return a > b
