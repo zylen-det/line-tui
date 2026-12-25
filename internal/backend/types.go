@@ -96,6 +96,15 @@ type Invitation struct {
 	Title  string
 }
 
+type UserProfile struct {
+	MID           string
+	DisplayName   string
+	OriginalName  string
+	StatusMessage string
+	AvatarPath    string
+	IsSelf        bool
+}
+
 type HistoryPage struct {
 	Messages   []Message
 	NextCursor string

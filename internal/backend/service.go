@@ -29,6 +29,7 @@ type Service interface {
 	LoadHistory(ctx context.Context, chatID string, limit int) ([]Message, error)
 	LoadHistoryPage(ctx context.Context, chatID string, limit int, cursor string) (*HistoryPage, error)
 	LoadDetails(ctx context.Context, chatID string) (*ChatDetails, error)
+	LoadUserProfile(ctx context.Context, mid string) (*UserProfile, error)
 	ListContacts(ctx context.Context) ([]Contact, error)
 	ListInvites(ctx context.Context) ([]Invitation, error)
 	AcceptInvite(ctx context.Context, chatID string) error
@@ -656,6 +657,83 @@ func (s *LineService) LoadDetails(ctx context.Context, chatID string) (*ChatDeta
 		return nil
 	})
 	return details, err
+}
+
+func (s *LineService) LoadUserProfile(ctx context.Context, mid string) (*UserProfile, error) {
+	var out *UserProfile
+	err := s.withLock(ctx, func() error {
+		self := s.getSelfMID()
+		if mid == "" || mid == self {
+			var p *line.Profile
+			if err := s.manager.DoContext(ctx, func(api session.API) (err error) {
+				p, err = api.GetProfileContext(ctx)
+				return
+			}); err != nil {
+				return err
+			}
+			if p == nil {
+				return errors.New("profile unavailable")
+			}
+			out = &UserProfile{
+				MID:           p.Mid,
+				DisplayName:   sanitizeText(p.DisplayName),
+				StatusMessage: sanitizeText(p.StatusMessage),
+				AvatarPath:    p.PicturePath,
+				IsSelf:        true,
+			}
+			return nil
+		}
+
+		var resp *line.ContactsResponse
+		if err := s.manager.DoContext(ctx, func(api session.API) (err error) {
+			resp, err = api.GetContactsV2Context(ctx, []string{mid})
+			return
+		}); err == nil && resp != nil {
+			if w, ok := resp.Contacts[mid]; ok {
+				c := w.Contact
+				dn := sanitizeText(c.EffectiveDisplayName())
+				orig := sanitizeText(c.DisplayName)
+				if dn == "" {
+					dn = mid
+				}
+				if orig == dn {
+					orig = ""
+				}
+				out = &UserProfile{
+					MID:           mid,
+					DisplayName:   dn,
+					OriginalName:  orig,
+					StatusMessage: sanitizeText(c.StatusMessage),
+					AvatarPath:    c.PicturePath,
+				}
+				return nil
+			}
+		}
+
+		var bp *line.BuddyProfile
+		if err := s.manager.DoContext(ctx, func(api session.API) (err error) {
+			bp, err = api.GetBuddyProfileContext(ctx, mid)
+			return
+		}); err == nil && bp != nil {
+			dn := sanitizeText(bp.DisplayName)
+			if dn == "" {
+				dn = mid
+			}
+			out = &UserProfile{
+				MID:         mid,
+				DisplayName: dn,
+				AvatarPath:  bp.PicturePath,
+			}
+			return nil
+		}
+
+		out = &UserProfile{
+			MID:         mid,
+			DisplayName: s.lookupCachedName(mid),
+		}
+		return nil
+	})
+	return out, err
 }
 
 func (s *LineService) ListContacts(ctx context.Context) ([]Contact, error) {
