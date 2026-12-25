@@ -30,6 +30,7 @@ const (
 	ModalContacts
 	ModalInvites
 	ModalMsgSearch
+	ModalUserProfile
 )
 
 type stickerPreset struct {
@@ -130,10 +131,16 @@ type (
 		invites []backend.Invitation
 		err     error
 	}
+	userProfileLoadedMsg struct {
+		profile    *backend.UserProfile
+		avatarRows []string
+		err        error
+	}
 	avatarLoadedMsg struct {
 		chatID      string
 		avatarPath  string
 		listRows    []string
+		msgRows     []string
 		detailsRows []string
 		err         error
 	}
@@ -226,10 +233,13 @@ type AppModel struct {
 	invitesLoaded  bool
 
 	// Modals
-	modal       ModalKind
-	modalIdx    int
-	fileInput   textinput.Model
-	searchInput textinput.Model
+	modal              ModalKind
+	modalIdx           int
+	fileInput          textinput.Model
+	searchInput        textinput.Model
+	userProfile        *backend.UserProfile
+	userProfileLoading bool
+	userProfileAvatar  []string
 
 	// Toast
 	toast      string
@@ -248,7 +258,7 @@ type AppModel struct {
 
 func NewAppModel(ctx context.Context, svc backend.Service) *AppModel {
 	comp := textarea.New()
-	comp.Placeholder = "Message..."
+	comp.Placeholder = "[i] to type..."
 	comp.Prompt = ""
 	comp.ShowLineNumbers = false
 	comp.SetHeight(2)
@@ -463,8 +473,10 @@ func (m *AppModel) setFocus(f Focus) {
 	}
 	m.focus = f
 	if f == FocusComposer && m.activeChatID != "" {
+		m.composer.Placeholder = "Message..."
 		m.composer.Focus()
 	} else {
+		m.composer.Placeholder = "[i] to type..."
 		m.composer.Blur()
 	}
 }
@@ -764,6 +776,16 @@ func (m *AppModel) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.invites = msg.invites
 		return m, nil
 
+	case userProfileLoadedMsg:
+		m.userProfileLoading = false
+		if msg.err != nil {
+			m.modal = ModalNone
+			return m, m.showToast("Profile: "+msg.err.Error(), true)
+		}
+		m.userProfile = msg.profile
+		m.userProfileAvatar = msg.avatarRows
+		return m, nil
+
 	case thumbLoadedMsg:
 		m.storeThumbResult(msg)
 		return m, nil
@@ -812,7 +834,7 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 		inner := layout.Chats.Inset(1)
 		chats := m.visibleChats()
 		if pt.In(inner) && len(chats) > 0 {
-			const rowH = 3
+			const rowH = 4
 			capacity := max(0, inner.Dy()/rowH)
 			start := 0
 			if m.chatFocusIdx >= capacity && capacity > 0 {
@@ -1050,6 +1072,10 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.detailsOpen = false
 				m.setFocus(FocusComposer)
 			}
+		case "u":
+			if ac := m.activeChat(); ac != nil && ac.Kind == backend.ChatDirect {
+				return m, m.openUserProfileModal(ac.ID)
+			}
 		case "j", "down":
 			m.detailsScroll++
 		case "k", "up":
@@ -1195,6 +1221,10 @@ func (m *AppModel) handleConversationKey(ks string) (tea.Model, tea.Cmd) {
 		}
 	case "I":
 		return m, m.openInvitesModal()
+	case "u":
+		if sel := m.selectedMessage(); sel != nil && sel.SenderMID != "" {
+			return m, m.openUserProfileModal(sel.SenderMID)
+		}
 	case "a":
 		if m.selectedMessage() != nil {
 			m.modal = ModalReactionPicker
@@ -1233,6 +1263,32 @@ func (m *AppModel) openContactsModal() tea.Cmd {
 	return func() tea.Msg {
 		contacts, err := m.svc.ListContacts(m.ctx)
 		return contactsLoadedMsg{contacts: contacts, err: err}
+	}
+}
+
+func (m *AppModel) openUserProfileModal(mid string) tea.Cmd {
+	if m.svc == nil {
+		return nil
+	}
+	m.modal = ModalUserProfile
+	m.userProfile = nil
+	m.userProfileAvatar = nil
+	m.userProfileLoading = true
+	return func() tea.Msg {
+		p, err := m.svc.LoadUserProfile(m.ctx, mid)
+		if err != nil {
+			return userProfileLoadedMsg{err: err}
+		}
+		var avRows []string
+		if p != nil && p.AvatarPath != "" {
+			if data, dlErr := m.svc.DownloadAvatar(m.ctx, p.AvatarPath); dlErr == nil {
+				_, _, detailsRows, decErr := decodeAndRenderAvatar(data)
+				if decErr == nil {
+					avRows = detailsRows
+				}
+			}
+		}
+		return userProfileLoadedMsg{profile: p, avatarRows: avRows}
 	}
 }
 
@@ -1425,6 +1481,31 @@ func (m *AppModel) sendComposerText() tea.Cmd {
 	}
 }
 
+type messageActionItem struct {
+	key   string
+	label string
+}
+
+func messageActionItems(sel *backend.Message) []messageActionItem {
+	items := []messageActionItem{
+		{key: "r", label: "r  Reply"},
+		{key: "a", label: "a  React"},
+		{key: "y", label: "y  Copy text"},
+		{key: "v", label: "v  Download attachment"},
+		{key: "D", label: "D  Unsend (own message)"},
+		{key: "u", label: "u  User info"},
+	}
+	if sel != nil {
+		if sel.Kind == "image" {
+			items = append(items, messageActionItem{key: "o", label: "o  View image"})
+		}
+		if sel.ReplyToID != "" {
+			items = append(items, messageActionItem{key: "g", label: "g  Go to referenced message"})
+		}
+	}
+	return items
+}
+
 func (m *AppModel) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	ks := msg.String()
 	switch m.modal {
@@ -1556,10 +1637,8 @@ func (m *AppModel) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.modal = ModalNone
 			return m, nil
 		}
-		actionCount := 5
-		if sel.Kind == "image" {
-			actionCount = 6
-		}
+		actions := messageActionItems(sel)
+		actionCount := len(actions)
 		switch ks {
 		case "j", "down":
 			m.modalIdx = (m.modalIdx + 1) % actionCount
@@ -1600,34 +1679,19 @@ func (m *AppModel) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if sel.Kind == "image" {
 				return m, m.openImageViewer(m.activeChatID, sel.ID)
 			}
+		case "u":
+			if sel.SenderMID != "" {
+				return m, m.openUserProfileModal(sel.SenderMID)
+			}
 		case "g":
 			if sel.ReplyToID != "" {
 				m.modal = ModalNone
 				return m, m.jumpToMessageID(sel.ReplyToID)
 			}
 		case "enter":
-			switch m.modalIdx {
-			case 0:
-				return m.handleModalKey(tea.KeyPressMsg{Code: 'r', Text: "r"})
-			case 1:
-				return m.handleModalKey(tea.KeyPressMsg{Code: 'a', Text: "a"})
-			case 2:
-				return m.handleModalKey(tea.KeyPressMsg{Code: 'y', Text: "y"})
-			case 3:
-				return m.handleModalKey(tea.KeyPressMsg{Code: 'v', Text: "v"})
-			case 4:
-				return m.handleModalKey(tea.KeyPressMsg{Code: 'D', Text: "D"})
-			case 5:
-				if sel.Kind == "image" {
-					return m.handleModalKey(tea.KeyPressMsg{Code: 'o', Text: "o"})
-				}
-				if sel.ReplyToID != "" {
-					return m.handleModalKey(tea.KeyPressMsg{Code: 'g', Text: "g"})
-				}
-			case 6:
-				if sel.ReplyToID != "" {
-					return m.handleModalKey(tea.KeyPressMsg{Code: 'g', Text: "g"})
-				}
+			if m.modalIdx >= 0 && m.modalIdx < len(actions) {
+				k := actions[m.modalIdx].key
+				return m.handleModalKey(tea.KeyPressMsg{Code: rune(k[0]), Text: k})
 			}
 		}
 		return m, nil
@@ -1870,6 +1934,45 @@ func (m *AppModel) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.modalIdx = 0
 			return m, cmd
 		}
+
+	case ModalUserProfile:
+		switch ks {
+		case "esc", "q":
+			m.modal = ModalNone
+			return m, nil
+		case "enter", "c":
+			if m.userProfile != nil && !m.userProfile.IsSelf && m.userProfile.MID != "" {
+				p := m.userProfile
+				m.modal = ModalNone
+				foundIdx := -1
+				for i, existing := range m.chats {
+					if existing.ID == p.MID {
+						foundIdx = i
+						break
+					}
+				}
+				if foundIdx < 0 {
+					m.chats = append([]backend.Chat{{
+						ID:            p.MID,
+						Kind:          backend.ChatDirect,
+						Title:         p.DisplayName,
+						AvatarPath:    p.AvatarPath,
+						AccentColorID: backend.AccentIDForMID(p.MID),
+					}}, m.chats...)
+					m.chatFilter = ""
+					m.chatUnreadOnly = false
+					m.chatFocusIdx = 0
+				} else {
+					m.chatFilter = ""
+					m.chatUnreadOnly = false
+					m.chatFocusIdx = foundIdx
+				}
+				return m, m.openFocusedChat()
+			}
+			m.modal = ModalNone
+			return m, nil
+		}
+		return m, nil
 	}
 	return m, nil
 }
@@ -1953,6 +2056,7 @@ type avatarEntry struct {
 	path        string
 	status      thumbStatus
 	listRows    []string
+	msgRows     []string
 	detailsRows []string
 }
 
@@ -1968,6 +2072,7 @@ func (m *AppModel) storeAvatarResult(msg avatarLoadedMsg) {
 		path:        msg.avatarPath,
 		status:      thumbReady,
 		listRows:    msg.listRows,
+		msgRows:     msg.msgRows,
 		detailsRows: msg.detailsRows,
 	}
 }
@@ -1983,7 +2088,7 @@ func (m *AppModel) requestVisibleAvatarsCmd() tea.Cmd {
 	layout := ComputeLayout(m.width, m.height, m.detailsOpen, m.focus)
 	capacity := 12
 	if !layout.Chats.Empty() {
-		capacity = max(1, (layout.Chats.Dy()-2)/3)
+		capacity = max(1, (layout.Chats.Dy()-2)/4)
 	}
 	start := 0
 	if m.chatFocusIdx >= capacity {
@@ -2021,11 +2126,12 @@ func (m *AppModel) requestVisibleAvatarsCmd() tea.Cmd {
 			if err != nil {
 				return avatarLoadedMsg{chatID: chatID, avatarPath: avatarPath, err: err}
 			}
-			listRows, detailsRows, err := decodeAndRenderAvatar(data)
+			listRows, msgRows, detailsRows, err := decodeAndRenderAvatar(data)
 			return avatarLoadedMsg{
 				chatID:      chatID,
 				avatarPath:  avatarPath,
 				listRows:    listRows,
+				msgRows:     msgRows,
 				detailsRows: detailsRows,
 				err:         err,
 			}

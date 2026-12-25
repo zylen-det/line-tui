@@ -207,7 +207,7 @@ func (m *AppModel) renderChatsPane(rect image.Rectangle, styles renderStyles) st
 		return framePane(title, "", m.focus == FocusChats, rect.Dx(), rect.Dy(), lines, styles)
 	}
 
-	const rowH = 3
+	const rowH = 4
 	capacity := max(0, (h-len(lines))/rowH)
 	if capacity == 0 {
 		return framePane(title, "", m.focus == FocusChats, rect.Dx(), rect.Dy(), lines, styles)
@@ -226,12 +226,12 @@ func (m *AppModel) renderChatsPane(rect image.Rectangle, styles renderStyles) st
 		avatarW := min(6, w)
 		var avatarRows []string
 		if avatarW == 6 && m.avatarCache != nil {
-			if ae := m.avatarCache[c.ID]; ae != nil && ae.status == thumbReady && len(ae.listRows) == rowH {
+			if ae := m.avatarCache[c.ID]; ae != nil && ae.status == thumbReady && len(ae.listRows) == 3 {
 				avatarRows = ae.listRows
 			}
 		}
 		if len(avatarRows) == 0 {
-			avatarRows = renderChatAvatarLines(c.ID, c.Title, avatarW, rowH, styles)
+			avatarRows = renderChatAvatarLines(c.ID, c.Title, avatarW, 3, styles)
 		}
 		gapW := 0
 		if w > avatarW {
@@ -269,11 +269,20 @@ func (m *AppModel) renderChatsPane(rect image.Rectangle, styles renderStyles) st
 			}
 		}
 
-		meta := chatMetadataLine(c.LastMessageAt, c.UnreadCount)
-		rowTexts := [3]string{c.Title, prev, meta}
-		rowStyles := [3]lipgloss.Style{tStyle, pStyle, mStyle}
+		ts := formatChatTimestamp(c.LastMessageAt)
+		badge := ""
+		if c.UnreadCount > 0 {
+			badge = fmt.Sprintf("(%d)", c.UnreadCount)
+		}
+		bStyle := styles.Accent
+		if isFocused {
+			bStyle = styles.SelectedAccent
+		}
 
-		for r := 0; r < rowH && len(lines) < h; r++ {
+		rowTexts := [2]string{c.Title, prev}
+		rowStyles := [2]lipgloss.Style{tStyle, pStyle}
+
+		for r := 0; r < 3 && len(lines) < h; r++ {
 			var row strings.Builder
 			if r < len(avatarRows) {
 				row.WriteString(avatarRows[r])
@@ -282,9 +291,31 @@ func (m *AppModel) renderChatsPane(rect image.Rectangle, styles renderStyles) st
 				row.WriteString(bgStyle.Render(" "))
 			}
 			if textW > 0 {
-				row.WriteString(renderLine(rowStyles[r], rowTexts[r], textW))
+				if r < 2 {
+					row.WriteString(renderLine(rowStyles[r], rowTexts[r], textW))
+				} else {
+					badgeW := displayWidth(badge)
+					tsStr := ansi.Truncate(ts, max(0, textW-badgeW-1), "…")
+					if badge == "" {
+						tsStr = ansi.Truncate(ts, textW, "…")
+					}
+					tsW := displayWidth(tsStr)
+					gap := max(0, textW-tsW-badgeW)
+					if tsStr != "" {
+						row.WriteString(mStyle.Render(tsStr))
+					}
+					if gap > 0 {
+						row.WriteString(bgStyle.Render(strings.Repeat(" ", gap)))
+					}
+					if badge != "" {
+						row.WriteString(bStyle.Render(badge))
+					}
+				}
 			}
 			lines = append(lines, row.String())
+		}
+		if len(lines) < h {
+			lines = append(lines, "")
 		}
 	}
 
@@ -358,18 +389,6 @@ func renderChatAvatarLines(seed, name string, w, h int, styles renderStyles) []s
 		rows[r] = b.String()
 	}
 	return rows
-}
-
-func chatMetadataLine(tsMs int64, unread int) string {
-	ts := formatChatTimestamp(tsMs)
-	switch {
-	case ts != "" && unread > 0:
-		return fmt.Sprintf("%s • %d unread", ts, unread)
-	case unread > 0:
-		return fmt.Sprintf("%d unread", unread)
-	default:
-		return ts
-	}
 }
 
 func (m *AppModel) renderConversationPane(rect image.Rectangle, styles renderStyles) (string, []inlinePlacement, image.Rectangle) {
@@ -513,7 +532,11 @@ func (m *AppModel) messageHeight(chatID string, msgs []backend.Message, idx int,
 		h++
 	}
 	if msg.ReplyToID != "" {
-		h++
+		if findReplyTarget(msgs, msg.ReplyToID) != nil {
+			h += 2
+		} else {
+			h++
+		}
 	}
 	if isVisualMedia(msg) {
 		h += singleThumbH
@@ -591,7 +614,9 @@ func (m *AppModel) visibleImageIndices(chatID string, msgs []backend.Message, w,
 		return nil
 	}
 	bodyW := max(1, w-4)
-	if w < 4 {
+	if w >= 10 {
+		bodyW = max(1, w-8)
+	} else if w < 4 {
 		bodyW = w
 	}
 	blocks := groupMessageBlocks(msgs)
@@ -658,17 +683,31 @@ func (m *AppModel) visibleThumbProgress(chatID string, msgs []backend.Message, w
 	return ready, loading, total
 }
 
+func findReplyTarget(msgs []backend.Message, replyToID string) *backend.Message {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].ID == replyToID {
+			return &msgs[i]
+		}
+	}
+	return nil
+}
+
 func formatSenderHeader(msg backend.Message, styles renderStyles) string {
 	senderName := msg.SenderName
 	if senderName == "" {
 		senderName = msg.SenderMID
 	}
 	ts := msg.SentAt.Local().Format("15:04")
-	lock := ""
-	if msg.Encrypted {
-		lock = " 🔒"
+	return styles.senderStyle(msg.SenderAccentID).Render(senderName) + styles.Muted.Render("  "+ts)
+}
+
+func (m *AppModel) messageSenderAvatar(senderMID, senderName string, styles renderStyles) []string {
+	if m.avatarCache != nil && senderMID != "" {
+		if ae := m.avatarCache[senderMID]; ae != nil && ae.status == thumbReady && len(ae.msgRows) == 2 {
+			return ae.msgRows
+		}
 	}
-	return styles.senderStyle(msg.SenderAccentID).Render(senderName) + styles.Muted.Render(" "+ts+lock)
+	return renderChatAvatarLines(senderMID, senderName, 4, 2, styles)
 }
 
 func (m *AppModel) renderSingleMessage(
@@ -680,50 +719,104 @@ func (m *AppModel) renderSingleMessage(
 	styles renderStyles,
 ) ([]string, []inlinePlacement) {
 	msg := msgs[idx]
-	innerW := max(1, w-2)
+	showHeader := idx == 0 || msgs[idx-1].SenderMID != msg.SenderMID
+
+	avatarColW := 0
+	if w >= 10 {
+		avatarColW = 4
+	}
+	frameW := max(1, w-avatarColW)
+	innerW := max(1, frameW-2)
+	cardBodyW := bodyW
+	if avatarColW > 0 {
+		cardBodyW = max(1, frameW-4)
+	}
 
 	var bodyLines []string
 	if !isVisualMedia(msg) || (msg.Text != "" && msg.Text != "[Photo]" && msg.Text != "[Sticker]") {
-		bodyLines = m.wrapMessageBody(chatID, msg, bodyW)
+		bodyLines = m.wrapMessageBody(chatID, msg, cardBodyW)
 	}
 
 	out := make([]string, 0, 4+len(bodyLines)+singleThumbH)
 	var placements []inlinePlacement
 
+	var avatarRows []string
+	if avatarColW == 4 && showHeader {
+		senderName := msg.SenderName
+		if senderName == "" {
+			senderName = msg.SenderMID
+		}
+		avatarRows = m.messageSenderAvatar(msg.SenderMID, senderName, styles)
+	}
+
+	leftPrefix := func(rowIdx int) string {
+		if avatarColW == 0 {
+			return ""
+		}
+		if rowIdx < len(avatarRows) {
+			return avatarRows[rowIdx]
+		}
+		return strings.Repeat(" ", avatarColW)
+	}
+
 	var lBar, rBar string
-	if selected && w >= 4 {
-		out = append(out, styles.FocusedBorder.Render("╭"+strings.Repeat("─", innerW)+"╮"))
-		lBar = styles.FocusedBorder.Render("│")
-		rBar = styles.FocusedBorder.Render("│")
-	} else {
-		out = append(out, "")
-		if w >= 4 {
+	if frameW >= 4 {
+		if selected {
+			lBar = styles.FocusedBorder.Render("│")
+			rBar = styles.FocusedBorder.Render("│")
+		} else {
 			lBar = " "
 			rBar = " "
 		}
 	}
 
 	wrapRow := func(content string) string {
-		if w < 4 {
-			return fitLine(content, w)
+		rowIdx := len(out)
+		prefix := leftPrefix(rowIdx)
+		if frameW < 4 {
+			return prefix + fitLine(content, frameW)
 		}
-		return lBar + " " + fitLine(content, bodyW) + " " + rBar
+		return prefix + lBar + " " + fitLine(content, cardBodyW) + " " + rBar
 	}
 
-	if idx == 0 || msgs[idx-1].SenderMID != msg.SenderMID {
-		out = append(out, wrapRow(formatSenderHeader(msg, styles)))
+	if showHeader {
+		headerPrefix := leftPrefix(0)
+		if avatarColW > 0 {
+			headerPrefix += " "
+		}
+		out = append(out, headerPrefix+fitLine(formatSenderHeader(msg, styles), max(1, w-avatarColW-1)))
+	}
+
+	topRowPrefix := leftPrefix(len(out))
+	if selected && frameW >= 4 {
+		out = append(out, topRowPrefix+styles.FocusedBorder.Render("╭"+strings.Repeat("─", innerW)+"╮"))
+	} else {
+		out = append(out, topRowPrefix)
 	}
 
 	if msg.ReplyToID != "" {
-		out = append(out, wrapRow(styles.Muted.Render("↳ Reply to #"+msg.ReplyToID)))
+		if ref := findReplyTarget(msgs, msg.ReplyToID); ref != nil {
+			refSender := ref.SenderName
+			if refSender == "" {
+				refSender = ref.SenderMID
+			}
+			refText := strings.ReplaceAll(ref.Text, "\n", " ")
+			if refText == "" {
+				refText = "[" + ref.Kind + "]"
+			}
+			out = append(out, wrapRow(styles.Muted.Render("Reply · "+refSender)))
+			out = append(out, wrapRow(styles.Muted.Render(refText)))
+		} else {
+			out = append(out, wrapRow(styles.Muted.Render("Reply · #"+msg.ReplyToID)))
+		}
 	}
 
 	if isVisualMedia(msg) {
 		entry := m.getThumbEntry(chatID, msg.ID)
 		thumbTopY := len(out)
-		thumbX := 2
-		if w < 4 {
-			thumbX = 0
+		thumbX := avatarColW + 2
+		if frameW < 4 {
+			thumbX = avatarColW
 		}
 		mediaLabel := "[Photo]"
 		if msg.Kind == "sticker" {
@@ -792,8 +885,8 @@ func (m *AppModel) renderSingleMessage(
 		out = append(out, wrapRow(strings.Join(parts, " ")))
 	}
 
-	if selected && w >= 4 {
-		out = append(out, styles.FocusedBorder.Render("╰"+strings.Repeat("─", innerW)+"╯"))
+	if selected && frameW >= 4 {
+		out = append(out, leftPrefix(len(out))+styles.FocusedBorder.Render("╰"+strings.Repeat("─", innerW)+"╯"))
 	} else {
 		out = append(out, "")
 	}
@@ -817,13 +910,25 @@ func (m *AppModel) renderMultiImageBlock(
 
 	leftPad := ""
 	leftOffset := 0
-	if w >= 4 {
+	if w >= 10 {
+		leftPad = "     "
+		leftOffset = 5
+	} else if w >= 4 {
 		leftPad = "  "
 		leftOffset = 2
 	}
 
 	if blk.start == 0 || msgs[blk.start-1].SenderMID != first.SenderMID {
-		out = append(out, leftPad+fitLine(formatSenderHeader(first, styles), bodyW))
+		if w >= 10 {
+			senderName := first.SenderName
+			if senderName == "" {
+				senderName = first.SenderMID
+			}
+			avRows := m.messageSenderAvatar(first.SenderMID, senderName, styles)
+			out = append(out, avRows[0]+" "+fitLine(formatSenderHeader(first, styles), max(1, w-5)))
+		} else {
+			out = append(out, leftPad+fitLine(formatSenderHeader(first, styles), bodyW))
+		}
 	}
 
 	topRule := strings.Repeat("─", albumCellThumbW)
@@ -912,7 +1017,9 @@ func (m *AppModel) renderVisibleMessages(chatID string, msgs []backend.Message, 
 		return nil, nil
 	}
 	bodyW := max(1, w-4)
-	if w < 4 {
+	if w >= 10 {
+		bodyW = max(1, w-8)
+	} else if w < 4 {
 		bodyW = w
 	}
 
@@ -1077,7 +1184,7 @@ func (m *AppModel) renderComposerLines(w, compH int, styles renderStyles) []stri
 	m.composer.SetWidth(inputW)
 	m.composer.SetHeight(remH)
 	compRows := strings.Split(m.composer.View(), "\n")
-	btns := styles.Muted.Render(stickerBtn) + " " + styles.Muted.Render(fileBtn) + " " + styles.Accent.Render(sendBtn)
+	btns := styles.Accent.Render(stickerBtn) + " " + styles.Accent.Render(fileBtn) + " " + styles.Accent.Render(sendBtn)
 
 	for r := 0; r < remH; r++ {
 		row := ""
@@ -1211,20 +1318,10 @@ func (m *AppModel) renderModalLayer(styles renderStyles) (*lipgloss.Layer, image
 	case ModalAuth:
 		return m.buildAuthModal(styles)
 	case ModalMessageActions:
-		items := []string{
-			"r  Reply",
-			"a  React",
-			"y  Copy text",
-			"v  Download attachment",
-			"D  Unsend (own message)",
-		}
-		if sel := m.selectedMessage(); sel != nil {
-			if sel.Kind == "image" {
-				items = append(items, "o  View image")
-			}
-			if sel.ReplyToID != "" {
-				items = append(items, "g  Go to referenced message")
-			}
+		actions := messageActionItems(m.selectedMessage())
+		items := make([]string, len(actions))
+		for i, a := range actions {
+			items[i] = a.label
 		}
 		return m.buildListModal("Message Actions", items, styles)
 	case ModalReactionPicker:
@@ -1285,6 +1382,8 @@ func (m *AppModel) renderModalLayer(styles renderStyles) (*lipgloss.Layer, image
 			}
 		}
 		return m.buildSearchListModal("Search Messages", m.searchInput.View(), "↑/↓ select • Enter jump • Esc close", items, styles)
+	case ModalUserProfile:
+		return m.buildUserProfileModal(styles)
 	case ModalFileSend:
 		return m.buildInputModal("Send File (max 20 MiB)", m.fileInput.View(), "Enter to send • Esc to cancel", styles)
 	case ModalChatSearch:
@@ -1511,6 +1610,49 @@ func (m *AppModel) buildInputModal(title, inputView, hint string, styles renderS
 		renderLine(styles.Muted, hint, innerW),
 	}
 	box := framePane(title, "", true, w, h, lines, styles)
+	x := max(0, (m.width-w)/2)
+	y := max(0, (m.height-h)/2)
+	return lipgloss.NewLayer(box).X(x).Y(y).Z(1), image.Rect(x, y, x+w, y+h)
+}
+
+func (m *AppModel) buildUserProfileModal(styles renderStyles) (*lipgloss.Layer, image.Rectangle) {
+	w := min(m.width-4, 54)
+	innerW := max(1, w-2)
+	var lines []string
+	if m.userProfileLoading || m.userProfile == nil {
+		lines = []string{"", renderLine(styles.Muted, "Loading profile...", innerW), ""}
+	} else {
+		p := m.userProfile
+		avPad := strings.Repeat(" ", centeredX(innerW, 10))
+		if len(m.userProfileAvatar) == 4 {
+			for _, r := range m.userProfileAvatar {
+				lines = append(lines, avPad+r)
+			}
+		} else {
+			for _, r := range renderChatAvatarLines(p.MID, p.DisplayName, 10, 4, styles) {
+				lines = append(lines, avPad+r)
+			}
+		}
+		lines = append(lines, "")
+		lines = append(lines, renderLine(styles.Emphasis, " "+p.DisplayName, innerW))
+		if p.OriginalName != "" {
+			lines = append(lines, renderLine(styles.Muted, " Name: "+p.OriginalName, innerW))
+		}
+		if p.StatusMessage != "" {
+			for _, wl := range wrapText(p.StatusMessage, max(1, innerW-2)) {
+				lines = append(lines, renderLine(styles.Base, " "+wl, innerW))
+			}
+		}
+		lines = append(lines, renderLine(styles.Muted, " MID: "+p.MID, innerW))
+		lines = append(lines, "")
+		hint := " Esc/q close"
+		if !p.IsSelf {
+			hint = " Enter/c open chat • Esc/q close"
+		}
+		lines = append(lines, renderLine(styles.Accent, hint, innerW))
+	}
+	h := min(m.height-4, len(lines)+2)
+	box := framePane("User Profile", "", true, w, h, lines, styles)
 	x := max(0, (m.width-w)/2)
 	y := max(0, (m.height-h)/2)
 	return lipgloss.NewLayer(box).X(x).Y(y).Z(1), image.Rect(x, y, x+w, y+h)

@@ -364,16 +364,16 @@ func renderHalfBlockThumb(src image.Image, maxW, maxH int) thumbBlock {
 }
 
 // decodeAndRenderAvatar decodes a chat/user avatar image into fixed-size
-// halfblock rows for the chat list (6x3) and details pane (10x4).
-func decodeAndRenderAvatar(data []byte) (listRows, detailsRows []string, err error) {
+// halfblock rows for the chat list (6x3), inline messages (4x2), and details pane (10x4).
+func decodeAndRenderAvatar(data []byte) (listRows, msgRows, detailsRows []string, err error) {
 	if len(data) == 0 {
-		return nil, nil, errors.New("empty avatar data")
+		return nil, nil, nil, errors.New("empty avatar data")
 	}
 	src, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return renderHalfBlockExact(src, 6, 3), renderHalfBlockExact(src, 10, 4), nil
+	return renderHalfBlockExact(src, 6, 3), renderHalfBlockExact(src, 4, 2), renderHalfBlockExact(src, 10, 4), nil
 }
 
 func downsampleForProtocol(src image.Image, maxDim int) image.Image {
