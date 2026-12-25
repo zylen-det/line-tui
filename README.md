@@ -10,7 +10,7 @@ Terminal UI client for a personal LINE account, built in pure Go.
 
 ## Features
 
-- **LEGY transport**: Signs in as a secondary Android device over LINE's LEGY protocol (your phone stays signed in).
+- **LEGY transport & local history**: Signs in as a secondary Android device over LINE's LEGY protocol (your phone stays signed in). As a secondary device, LINE's servers only expose recent history (roughly the past 14 days), while any messages viewed or received in `line-tui` are saved locally so your history stays available across restarts.
 - **Letter Sealing E2EE**: End-to-end encryption for messages and files when supported by the chat, with explicit capability checks before HTTPS/TLS fallback.
 - **Inline image preview**: Automatic terminal graphics protocol detection (`Kitty` -> `iTerm2` -> `halfblocks`), configurable via `LINE_TUI_IMAGE_PROTOCOL` (`auto`, `kitty`, `iterm2`, `halfblocks`) and `LINE_TUI_IMAGE_QUALITY` (`efficient`, `balanced`, `high`, `original`).
 - **Album row grouping & large viewer**: Groups consecutive image messages into album rows and opens a large image viewer modal on `o`.
