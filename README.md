@@ -16,6 +16,16 @@ Terminal UI client for a personal LINE account, built in pure Go.
 - **Album row grouping & large viewer**: Groups consecutive image messages into album rows and opens a large image viewer modal on `o`.
 - **QR and email login**: Supports QR code login and email/password login from the terminal UI.
 
+## Install
+
+Install the latest prebuilt binary from [GitHub Releases](https://github.com/zylen-det/line-tui/releases):
+
+```sh
+curl -fsSL https://github.com/zylen-det/line-tui/releases/latest/download/install.sh | sh
+```
+
+Or download a prebuilt binary directly (`linux-amd64`, `linux-arm64`, `darwin-amd64`, `darwin-arm64`, `windows-amd64.exe`) from the release page.
+
 ## Build and run
 
 Requirements: Go 1.27.5. Linux and Windows support `CGO_ENABLED=0`; macOS requires CGO and Xcode Command Line Tools when using Keychain.
