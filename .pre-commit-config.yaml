@@ -1,0 +1,34 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+        exclude_types: [markdown]
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-added-large-files
+
+  - repo: https://github.com/tekwizely/pre-commit-golang
+    rev: v1.0.0-rc.4
+    hooks:
+      - id: go-imports
+        exclude: "(pb\\.go$|^pkg/ltsm/)"
+        args:
+          - "-local"
+          - "github.com/kongesque/line-cli"
+          - "-w"
+
+  - repo: local
+    hooks:
+      - id: go-vet
+        name: go vet
+        entry: bash -c 'go vet $(go list ./... | grep -v /ltsm)'
+        language: system
+        pass_filenames: false
+        types: [go]
+      - id: go-staticcheck
+        name: staticcheck
+        entry: bash -c 'staticcheck $(go list ./... | grep -v /ltsm)'
+        language: system
+        pass_filenames: false
+        types: [go]

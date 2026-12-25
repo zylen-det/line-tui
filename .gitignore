@@ -1,0 +1,44 @@
+*.yaml
+!.pre-commit-config.yaml
+
+*.db*
+*.log*
+
+/bin/
+/dist/
+
+# Local editor and OS files
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*.swo
+
+/docs/*
+!/docs/CLI*.md
+!/docs/JSON.md
+!/docs/SESSION.md
+!/docs/SECURITY.md
+!/docs/DEVELOPMENT.md
+!/docs/README.md
+
+/test
+
+# Libs
+*.dll
+*.a
+/vendor
+
+# Test files
+*.txt
+*.json
+
+# Executables
+*.exe
+
+# internal tools
+/tools
+
+PLAN.md
+PLAN-1.md
+ROADMAP.md
