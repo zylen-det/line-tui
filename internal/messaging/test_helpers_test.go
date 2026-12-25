@@ -5,7 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -355,4 +357,57 @@ func (f *fakeAPI) GetPreviousMessagesV2Context(context.Context, string, line.Mes
 
 func (f *fakeAPI) DetermineMediaMessageFlowContext(context.Context, string) (*line.MediaMessageFlowResponse, error) {
 	return &line.MediaMessageFlowResponse{FlowMap: map[string]int{"1": 2, "14": 2}}, nil
+}
+
+type fileCrypto struct {
+	*fakeCrypto
+	payloadSent []byte
+	contentType int
+}
+
+func (f *fileCrypto) EncryptGroupMessageRawVersion(chat, from string, version, kind int, payload []byte) ([]string, error) {
+	f.groupVersion = version
+	return f.EncryptGroupMessageRaw(chat, from, kind, payload)
+}
+
+func (f *fileCrypto) EncryptMessageRawVersion(_ string, _ string, _ int, _ string, _ int, _ int, version, kind int, payload []byte) ([]string, error) {
+	f.directVersion = version
+	f.payloadSent = payload
+	f.contentType = kind
+	return encryptedChunks(11, 22), f.encryptErr
+}
+
+func (f *fileCrypto) EncryptGroupMessageRaw(_ string, _ string, kind int, payload []byte) ([]string, error) {
+	f.payloadSent = payload
+	f.contentType = kind
+	return encryptedChunks(11, 33), f.encryptErr
+}
+
+type groupRegistrationAPI struct {
+	*fakeAPI
+	wire *line.Client
+}
+
+func (a *groupRegistrationAPI) RegisterE2EEGroupKeyContext(ctx context.Context, version int, chat string, members []string, keyIDs []int, wrapped []string) error {
+	return a.wire.RegisterE2EEGroupKeyContext(ctx, version, chat, members, keyIDs, wrapped)
+}
+
+func mutationDetails(t *testing.T, err error) *MutationError {
+	t.Helper()
+	var detail *MutationError
+	if !errors.As(err, &detail) {
+		t.Fatalf("missing outcome: %v", err)
+	}
+	return detail
+}
+
+func newLiveManager(t *testing.T) *session.Manager {
+	t.Helper()
+	m := session.NewManager(session.KeychainStore{})
+	version, err := line.ParseLEGYAppVersion(os.Getenv("LINE_CLI_LEGY_APP_VERSION"))
+	if err != nil {
+		t.Fatal("invalid LINE_CLI_LEGY_APP_VERSION")
+	}
+	m.LEGYAppVersion = version
+	return m
 }

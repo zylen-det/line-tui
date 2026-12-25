@@ -206,6 +206,7 @@ end-to-end encryption for every send.
 See [sending and encryption](https://kongesque.github.io/line-cli/guides/send/) and
 [session storage](https://kongesque.github.io/line-cli/guides/account/#storage-and-sign-out).
 `line-tui` defaults to a `0600` file-backed session (`~/.local/state/line-tui/session.json`, browser-profile-level security); pass `--storage=keychain` for OS keyring storage.
+In `line-tui`, set `LINE_TUI_IMAGE_PROTOCOL=auto|kitty|iterm2|halfblocks` (default `auto`: Kitty -> iTerm2 -> half-blocks) and `LINE_TUI_IMAGE_QUALITY=efficient|balanced|high|original` (default `balanced`) to control inline image rendering. Press `o` on a selected image to open the centered image viewer (`←`/`h` and `→`/`l` navigate, `v` downloads, `Esc`/`q` closes).
 
 ## Limitations
 

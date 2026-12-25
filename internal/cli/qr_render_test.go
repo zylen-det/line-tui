@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"os"
 	"strings"
 	"testing"
 
@@ -83,7 +84,7 @@ func TestQRWidthBoundaryAndNoClippedOutput(t *testing.T) {
 }
 
 func TestQRTerminalHonorsNoColorAndRedirectedOutput(t *testing.T) {
-	a, _, _, _, _, _ := qrApp(t, "")
+	a := &App{Getenv: os.Getenv}
 	a.QRTerminal = func() QRTerminal { return QRTerminal{Width: 80, TTY: true, ANSI: true, Colors: true, Dark: true} }
 	t.Setenv("NO_COLOR", "1")
 	terminal := a.qrTerminal()
