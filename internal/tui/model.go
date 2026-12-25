@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"image"
@@ -23,7 +24,32 @@ const (
 	ModalReactionPicker
 	ModalFileSend
 	ModalChatSearch
+	ModalImageViewer
+	ModalStickerPicker
+	ModalChatActions
+	ModalContacts
+	ModalInvites
+	ModalMsgSearch
 )
+
+type stickerPreset struct {
+	Label     string
+	PackageID string
+	StickerID string
+}
+
+var defaultStickers = []stickerPreset{
+	{Label: "Brown & Cony — OK!", PackageID: "11537", StickerID: "52002734"},
+	{Label: "Brown & Cony — Thank you", PackageID: "11537", StickerID: "52002735"},
+	{Label: "Brown & Cony — Happy", PackageID: "11537", StickerID: "52002736"},
+	{Label: "Brown & Cony — Haha", PackageID: "11537", StickerID: "52002737"},
+	{Label: "Brown & Cony — Love", PackageID: "11537", StickerID: "52002738"},
+	{Label: "Brown & Cony — Shy", PackageID: "11537", StickerID: "52002739"},
+	{Label: "Brown & Cony — Good", PackageID: "11537", StickerID: "52002740"},
+	{Label: "Brown & Cony — Cheer", PackageID: "11537", StickerID: "52002741"},
+	{Label: "Brown & Cony — Sorry", PackageID: "11537", StickerID: "52002744"},
+	{Label: "Brown & Cony — Cry", PackageID: "11537", StickerID: "52002748"},
+}
 
 // Messages sent into Bubble Tea's Update loop.
 type (
@@ -73,9 +99,45 @@ type (
 		path string
 		err  error
 	}
+	thumbLoadedMsg struct {
+		chatID string
+		msgID  string
+		single thumbBlock
+		album  thumbBlock
+		srcW   int
+		srcH   int
+		err    error
+	}
+	viewerLoadedMsg struct {
+		chatID string
+		msgID  string
+		proto  ImageProtocol
+		maxW   int
+		maxH   int
+		block  thumbBlock
+		srcW   int
+		srcH   int
+		err    error
+	}
 	toastExpiredMsg struct {
 		gen uint64
 	}
+	contactsLoadedMsg struct {
+		contacts []backend.Contact
+		err      error
+	}
+	invitesLoadedMsg struct {
+		invites []backend.Invitation
+		err     error
+	}
+	avatarLoadedMsg struct {
+		chatID      string
+		avatarPath  string
+		listRows    []string
+		detailsRows []string
+		err         error
+	}
+	flushGfxMsg struct{}
 )
 
 type cachedWrap struct {
@@ -131,12 +193,37 @@ type AppModel struct {
 	replyTarget         *backend.Message
 	msgWrapCache        map[string]*chatWrapCache
 
+	// Inline image thumbnail cache, graphics protocol, & viewer state
+	thumbCache     map[string]*thumbEntry
+	thumbLRU       *list.List
+	avatarCache    map[string]*avatarEntry
+	thumbFetchSem  chan struct{}
+	thumbDecodeSem chan struct{}
+	imageProtocol  ImageProtocol
+	imageQuality   ImageQuality
+	nextKittyID    uint32
+	activeKittyIDs []uint32
+	lastPlacements []inlinePlacement
+	pendingGfxSeq      string
+	lastGfxSeq         string
+	lastRenderedScroll int
+	viewerChatID       string
+	viewerMsgID    string
+
 	// Composer
 	composer textarea.Model
 
 	// Details
 	details        map[string]*backend.ChatDetails
 	detailsLoading bool
+	detailsScroll  int
+
+	// Chat & message filters / lists
+	chatUnreadOnly bool
+	contacts       []backend.Contact
+	contactsLoaded bool
+	invites        []backend.Invitation
+	invitesLoaded  bool
 
 	// Modals
 	modal       ModalKind
@@ -204,6 +291,14 @@ func NewAppModel(ctx context.Context, svc backend.Service) *AppModel {
 		historyExhausted: make(map[string]bool),
 		details:          make(map[string]*backend.ChatDetails),
 		msgWrapCache:     make(map[string]*chatWrapCache),
+		thumbCache:       make(map[string]*thumbEntry),
+		thumbLRU:         list.New(),
+		avatarCache:      make(map[string]*avatarEntry),
+		thumbFetchSem:    make(chan struct{}, maxConcurrentThumbFetch),
+		thumbDecodeSem:   make(chan struct{}, maxConcurrentThumbDecode),
+		imageProtocol:    detectImageProtocolFromEnv(),
+		imageQuality:     detectImageQualityFromEnv(),
+		nextKittyID:      1,
 		composer:         comp,
 		fileInput:        fileIn,
 		searchInput:      searchIn,
@@ -391,15 +486,19 @@ func (m *AppModel) activeChat() *backend.Chat {
 }
 
 func (m *AppModel) visibleChats() []backend.Chat {
-	if strings.TrimSpace(m.chatFilter) == "" {
+	q := strings.ToLower(strings.TrimSpace(m.chatFilter))
+	if q == "" && !m.chatUnreadOnly {
 		return m.chats
 	}
-	q := strings.ToLower(strings.TrimSpace(m.chatFilter))
 	var out []backend.Chat
 	for _, c := range m.chats {
-		if strings.Contains(strings.ToLower(c.Title), q) || strings.Contains(strings.ToLower(c.ID), q) {
-			out = append(out, c)
+		if m.chatUnreadOnly && c.UnreadCount <= 0 {
+			continue
 		}
+		if q != "" && !strings.Contains(strings.ToLower(c.Title), q) && !strings.Contains(strings.ToLower(c.ID), q) {
+			continue
+		}
+		out = append(out, c)
 	}
 	return out
 }
@@ -425,11 +524,43 @@ func (m *AppModel) mergeMessage(chatID string, msg backend.Message) {
 }
 
 func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if _, ok := msg.(flushGfxMsg); ok {
+		var cmds []tea.Cmd
+		if m.msgScroll != m.lastRenderedScroll {
+			m.lastRenderedScroll = m.msgScroll
+			if thumbCmd := m.requestVisibleThumbnailsCmd(); thumbCmd != nil {
+				cmds = append(cmds, thumbCmd)
+			}
+		}
+		seq := m.pendingGfxSeq
+		m.pendingGfxSeq = ""
+		if seq != "" && seq != m.lastGfxSeq {
+			m.lastGfxSeq = seq
+			cmds = append(cmds, tea.Raw(seq))
+		}
+		if len(cmds) == 0 {
+			return m, nil
+		}
+		return m, tea.Batch(cmds...)
+	}
+	next, cmd := m.updateCore(msg)
+	if _, isRaw := msg.(tea.RawMsg); !isRaw && (m.ensureFocusVisible || m.msgScroll != m.lastRenderedScroll || m.imageProtocol != ProtoHalfblocks || len(m.activeKittyIDs) > 0 || m.lastGfxSeq != "") {
+		flushCmd := func() tea.Msg { return flushGfxMsg{} }
+		if cmd == nil {
+			cmd = flushCmd
+		} else {
+			cmd = tea.Batch(cmd, flushCmd)
+		}
+	}
+	return next, cmd
+}
+
+func (m *AppModel) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		return m, nil
+		return m, m.requestVisibleThumbnailsCmd()
 
 	case streamMsg:
 		var cmds []tea.Cmd
@@ -502,6 +633,9 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						break
 					}
 				}
+				if ev.ChatID == m.activeChatID && ev.Message.Kind == "image" {
+					return m, m.requestVisibleThumbnailsCmd()
+				}
 			}
 		case "error":
 			m.connection = backend.ConnectionOffline
@@ -523,7 +657,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.chatFocusIdx >= len(m.chats) {
 			m.chatFocusIdx = max(0, len(m.chats)-1)
 		}
-		return m, nil
+		return m, m.requestVisibleAvatarsCmd()
 
 	case historyLoadedMsg:
 		m.historyLoading[msg.chatID] = false
@@ -553,7 +687,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.msgFocusIdx += len(older)
 				}
 			}
-			return m, nil
+			return m, m.requestVisibleThumbnailsCmd()
 		}
 		m.messages[msg.chatID] = msg.msgs
 		if msg.chatID == m.activeChatID {
@@ -565,7 +699,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.msgScroll = 0
 			m.ensureFocusVisible = false
 		}
-		return m, nil
+		return m, m.requestVisibleThumbnailsCmd()
 
 	case detailsLoadedMsg:
 		m.detailsLoading = false
@@ -614,6 +748,34 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.showToast("Saved to "+msg.path, false)
 
+	case contactsLoadedMsg:
+		m.contactsLoaded = true
+		if msg.err != nil {
+			return m, m.showToast("Contacts: "+msg.err.Error(), true)
+		}
+		m.contacts = msg.contacts
+		return m, nil
+
+	case invitesLoadedMsg:
+		m.invitesLoaded = true
+		if msg.err != nil {
+			return m, m.showToast("Invites: "+msg.err.Error(), true)
+		}
+		m.invites = msg.invites
+		return m, nil
+
+	case thumbLoadedMsg:
+		m.storeThumbResult(msg)
+		return m, nil
+
+	case avatarLoadedMsg:
+		m.storeAvatarResult(msg)
+		return m, nil
+
+	case viewerLoadedMsg:
+		m.storeViewerResult(msg)
+		return m, nil
+
 	case tea.MouseClickMsg:
 		return m.handleMouseClick(msg)
 
@@ -650,7 +812,7 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 		inner := layout.Chats.Inset(1)
 		chats := m.visibleChats()
 		if pt.In(inner) && len(chats) > 0 {
-			const rowH = 2
+			const rowH = 3
 			capacity := max(0, inner.Dy()/rowH)
 			start := 0
 			if m.chatFocusIdx >= capacity && capacity > 0 {
@@ -698,6 +860,27 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 					m.replyTarget = nil
 					return m, nil
 				}
+				// Handle clicks on [Sticker] [File] [Send] buttons on the first composer input row.
+				btnRow := compMinY + 1
+				if m.replyTarget != nil && m.replyTarget.ChatID == m.activeChatID {
+					btnRow++
+				}
+				if pt.Y == btnRow {
+					sendStart := inner.Max.X - len("[Send]")
+					fileStart := sendStart - 1 - len("[File]")
+					stkStart := fileStart - 1 - len("[Sticker]")
+					if pt.X >= sendStart {
+						return m, m.sendComposerText()
+					}
+					if pt.X >= fileStart {
+						m.openFileSendModal()
+						return m, nil
+					}
+					if pt.X >= stkStart {
+						m.openStickerPickerModal()
+						return m, nil
+					}
+				}
 				m.setFocus(FocusComposer)
 				recordClick("composer")
 				return m, nil
@@ -721,8 +904,10 @@ func (m *AppModel) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) 
 		chats := m.visibleChats()
 		if msg.Button == tea.MouseWheelUp && m.chatFocusIdx > 0 {
 			m.chatFocusIdx--
+			return m, m.requestVisibleAvatarsCmd()
 		} else if msg.Button == tea.MouseWheelDown && m.chatFocusIdx < len(chats)-1 {
 			m.chatFocusIdx++
+			return m, m.requestVisibleAvatarsCmd()
 		}
 		return m, nil
 	}
@@ -732,11 +917,13 @@ func (m *AppModel) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) 
 			m.msgScroll += 3
 			m.ensureFocusVisible = false
 			if m.nearHistoryTop() {
-				return m, m.loadOlderHistoryCmd(m.activeChatID)
+				return m, tea.Batch(m.loadOlderHistoryCmd(m.activeChatID), m.requestVisibleThumbnailsCmd())
 			}
+			return m, m.requestVisibleThumbnailsCmd()
 		} else if msg.Button == tea.MouseWheelDown {
 			m.msgScroll = max(0, m.msgScroll-3)
 			m.ensureFocusVisible = false
+			return m, m.requestVisibleThumbnailsCmd()
 		}
 	}
 	return m, nil
@@ -765,12 +952,13 @@ func (m *AppModel) openFocusedChat() tea.Cmd {
 	m.activeChatID = c.ID
 	m.replyTarget = nil
 	m.msgScroll = 0
+	m.detailsScroll = 0
 	if msgs := m.messages[c.ID]; len(msgs) > 0 {
 		m.msgFocusIdx = len(msgs) - 1
 	} else {
 		m.msgFocusIdx = -1
 	}
-	cmds := []tea.Cmd{m.loadHistoryCmd(c.ID)}
+	cmds := []tea.Cmd{m.loadHistoryCmd(c.ID), m.requestVisibleThumbnailsCmd()}
 	if m.detailsOpen {
 		cmds = append(cmds, m.loadDetailsCmd(c.ID))
 	}
@@ -798,6 +986,15 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "ctrl+o":
 			m.openFileSendModal()
 			return m, nil
+		case "ctrl+s":
+			m.openStickerPickerModal()
+			return m, nil
+		case "f2":
+			m.detailsOpen = !m.detailsOpen
+			if m.detailsOpen && m.activeChatID != "" {
+				return m, m.loadDetailsCmd(m.activeChatID)
+			}
+			return m, nil
 		case "enter":
 			return m, m.sendComposerText()
 		case "shift+enter", "ctrl+j":
@@ -819,6 +1016,9 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "K", "f2":
 		m.detailsOpen = !m.detailsOpen
+		if !m.detailsOpen && m.focus == FocusDetails {
+			m.setFocus(FocusConversation)
+		}
 		if m.detailsOpen && m.activeChatID != "" {
 			return m, m.loadDetailsCmd(m.activeChatID)
 		}
@@ -826,6 +1026,11 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+o":
 		if m.activeChatID != "" {
 			m.openFileSendModal()
+		}
+		return m, nil
+	case "ctrl+s":
+		if m.activeChatID != "" {
+			m.openStickerPickerModal()
 		}
 		return m, nil
 	}
@@ -836,9 +1041,19 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case FocusConversation:
 		return m.handleConversationKey(ks)
 	case FocusDetails:
-		if ks == "esc" || ks == "q" {
+		switch ks {
+		case "esc", "q":
 			m.detailsOpen = false
 			m.setFocus(FocusConversation)
+		case "i":
+			if m.activeChatID != "" {
+				m.detailsOpen = false
+				m.setFocus(FocusComposer)
+			}
+		case "j", "down":
+			m.detailsScroll++
+		case "k", "up":
+			m.detailsScroll = max(0, m.detailsScroll-1)
 		}
 		return m, nil
 	}
@@ -867,10 +1082,12 @@ func (m *AppModel) handleChatsKey(ks string) (tea.Model, tea.Cmd) {
 	case "j", "down":
 		if m.chatFocusIdx < len(chats)-1 {
 			m.chatFocusIdx++
+			return m, m.requestVisibleAvatarsCmd()
 		}
 	case "k", "up":
 		if m.chatFocusIdx > 0 {
 			m.chatFocusIdx--
+			return m, m.requestVisibleAvatarsCmd()
 		}
 	case "enter":
 		cmd := m.openFocusedChat()
@@ -882,6 +1099,18 @@ func (m *AppModel) handleChatsKey(ks string) (tea.Model, tea.Cmd) {
 		m.modal = ModalChatSearch
 		m.searchInput.SetValue(m.chatFilter)
 		m.searchInput.Focus()
+	case "a":
+		if m.chatFocusIdx >= 0 && m.chatFocusIdx < len(chats) {
+			m.modal = ModalChatActions
+			m.modalIdx = 0
+		}
+	case "U":
+		m.chatUnreadOnly = !m.chatUnreadOnly
+		m.chatFocusIdx = 0
+	case "n", "c":
+		return m, m.openContactsModal()
+	case "I":
+		return m, m.openInvitesModal()
 	case "u":
 		for i := 1; i <= len(chats); i++ {
 			idx := (m.chatFocusIdx + i) % len(chats)
@@ -911,6 +1140,7 @@ func (m *AppModel) handleConversationKey(ks string) (tea.Model, tea.Cmd) {
 		if len(msgs) > 0 && m.msgFocusIdx < len(msgs)-1 {
 			m.msgFocusIdx++
 			m.ensureFocusVisible = true
+			return m, m.requestVisibleThumbnailsCmd()
 		}
 	case "k", "up":
 		if len(msgs) > 0 {
@@ -921,29 +1151,50 @@ func (m *AppModel) handleConversationKey(ks string) (tea.Model, tea.Cmd) {
 			}
 			m.ensureFocusVisible = true
 			if m.msgFocusIdx <= 5 {
-				return m, m.loadOlderHistoryCmd(m.activeChatID)
+				return m, tea.Batch(m.loadOlderHistoryCmd(m.activeChatID), m.requestVisibleThumbnailsCmd())
 			}
+			return m, m.requestVisibleThumbnailsCmd()
 		}
 	case "ctrl+u", "pgup":
 		m.msgScroll += max(5, m.msgHistHeight/2)
 		m.ensureFocusVisible = false
 		if m.nearHistoryTop() {
-			return m, m.loadOlderHistoryCmd(m.activeChatID)
+			return m, tea.Batch(m.loadOlderHistoryCmd(m.activeChatID), m.requestVisibleThumbnailsCmd())
 		}
+		return m, m.requestVisibleThumbnailsCmd()
 	case "ctrl+d", "pgdown":
 		m.msgScroll = max(0, m.msgScroll-max(5, m.msgHistHeight/2))
 		m.ensureFocusVisible = false
+		return m, m.requestVisibleThumbnailsCmd()
 	case "enter":
 		if m.selectedMessage() != nil {
 			m.modal = ModalMessageActions
 			m.modalIdx = 0
 		}
+	case "o":
+		if sel := m.selectedMessage(); sel != nil && sel.Kind == "image" {
+			return m, m.openImageViewer(m.activeChatID, sel.ID)
+		}
+		return m, m.showToast("Selected message is not an image", false)
 	case "r":
 		if sel := m.selectedMessage(); sel != nil {
 			cp := *sel
 			m.replyTarget = &cp
 			m.setFocus(FocusComposer)
 		}
+	case "s":
+		if m.activeChatID != "" {
+			m.openStickerPickerModal()
+		}
+	case "/":
+		if m.activeChatID != "" {
+			m.modal = ModalMsgSearch
+			m.modalIdx = 0
+			m.searchInput.SetValue("")
+			m.searchInput.Focus()
+		}
+	case "I":
+		return m, m.openInvitesModal()
 	case "a":
 		if m.selectedMessage() != nil {
 			m.modal = ModalReactionPicker
@@ -971,10 +1222,172 @@ func (m *AppModel) handleConversationKey(ks string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *AppModel) openContactsModal() tea.Cmd {
+	m.modal = ModalContacts
+	m.modalIdx = 0
+	m.searchInput.SetValue("")
+	m.searchInput.Focus()
+	if m.svc == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		contacts, err := m.svc.ListContacts(m.ctx)
+		return contactsLoadedMsg{contacts: contacts, err: err}
+	}
+}
+
+func (m *AppModel) openInvitesModal() tea.Cmd {
+	m.modal = ModalInvites
+	m.modalIdx = 0
+	if m.svc == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		invites, err := m.svc.ListInvites(m.ctx)
+		return invitesLoadedMsg{invites: invites, err: err}
+	}
+}
+
+func (m *AppModel) filteredContacts() []backend.Contact {
+	q := strings.ToLower(strings.TrimSpace(m.searchInput.Value()))
+	if q == "" {
+		return m.contacts
+	}
+	var out []backend.Contact
+	for _, c := range m.contacts {
+		if strings.Contains(strings.ToLower(c.Name), q) || strings.Contains(strings.ToLower(c.MID), q) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+type msgSearchMatch struct {
+	Idx int
+	Msg backend.Message
+}
+
+func (m *AppModel) filteredMsgMatches() []msgSearchMatch {
+	msgs := m.messages[m.activeChatID]
+	q := strings.ToLower(strings.TrimSpace(m.searchInput.Value()))
+	var out []msgSearchMatch
+	for i := len(msgs) - 1; i >= 0; i-- {
+		msg := msgs[i]
+		if q == "" || strings.Contains(strings.ToLower(msg.Text), q) || strings.Contains(strings.ToLower(msg.SenderName), q) {
+			out = append(out, msgSearchMatch{Idx: i, Msg: msg})
+			if len(out) >= 50 {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (m *AppModel) markChatReadCmd(chatID string) tea.Cmd {
+	if chatID == "" || m.svc == nil {
+		return nil
+	}
+	for i := range m.chats {
+		if m.chats[i].ID == chatID {
+			m.chats[i].UnreadCount = 0
+			m.chats[i].UnreadKnown = true
+			break
+		}
+	}
+	return func() tea.Msg {
+		err := m.svc.MarkRead(m.ctx, chatID, "")
+		return actionResultMsg{label: "Marked as read", err: err}
+	}
+}
+
+func (m *AppModel) jumpToMessageID(id string) tea.Cmd {
+	if id == "" || m.activeChatID == "" {
+		return nil
+	}
+	msgs := m.messages[m.activeChatID]
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].ID == id {
+			m.msgFocusIdx = i
+			m.ensureFocusVisible = true
+			return m.requestVisibleThumbnailsCmd()
+		}
+	}
+	return m.showToast("Referenced message not in loaded history", false)
+}
+
 func (m *AppModel) openFileSendModal() {
 	m.modal = ModalFileSend
 	m.fileInput.SetValue("")
 	m.fileInput.Focus()
+}
+
+func (m *AppModel) openStickerPickerModal() {
+	m.modal = ModalStickerPicker
+	m.modalIdx = 0
+}
+
+func (m *AppModel) availableStickers() []stickerPreset {
+	list := make([]stickerPreset, 0, len(defaultStickers)+8)
+	seen := make(map[string]bool)
+	for _, s := range defaultStickers {
+		seen[s.PackageID+"/"+s.StickerID] = true
+		list = append(list, s)
+	}
+	for _, msg := range m.messages[m.activeChatID] {
+		if msg.Kind == "sticker" && msg.StickerPackageID != "" && msg.StickerID != "" {
+			key := msg.StickerPackageID + "/" + msg.StickerID
+			if !seen[key] {
+				seen[key] = true
+				list = append(list, stickerPreset{
+					Label:     "Chat sticker (" + key + ")",
+					PackageID: msg.StickerPackageID,
+					StickerID: msg.StickerID,
+				})
+				if len(list) >= 16 {
+					break
+				}
+			}
+		}
+	}
+	return list
+}
+
+func (m *AppModel) sendStickerCmd(pkgID, stkID string) tea.Cmd {
+	if m.activeChatID == "" || pkgID == "" || stkID == "" {
+		return nil
+	}
+	chatID := m.activeChatID
+	replyTo := ""
+	if m.replyTarget != nil {
+		replyTo = m.replyTarget.ID
+	}
+	m.replyTarget = nil
+
+	m.tempSeq++
+	tempID := fmt.Sprintf("pending-%d", m.tempSeq)
+	m.mergeMessage(chatID, backend.Message{
+		ID:               tempID,
+		ChatID:           chatID,
+		SenderName:       "You",
+		IsOutgoing:       true,
+		SentAt:           time.Now(),
+		Kind:             "sticker",
+		Text:             "[Sticker]",
+		StickerPackageID: pkgID,
+		StickerID:        stkID,
+		ReplyToID:        replyTo,
+		SendState:        backend.SendPending,
+	})
+	m.msgFocusIdx = len(m.messages[chatID]) - 1
+	m.msgScroll = 0
+
+	return tea.Batch(
+		func() tea.Msg {
+			sent, err := m.svc.SendSticker(m.ctx, chatID, pkgID, stkID, replyTo)
+			return sendResultMsg{chatID: chatID, tempID: tempID, msg: sent, err: err}
+		},
+		m.requestVisibleThumbnailsCmd(),
+	)
 }
 
 func (m *AppModel) sendComposerText() tea.Cmd {
@@ -1143,11 +1556,15 @@ func (m *AppModel) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.modal = ModalNone
 			return m, nil
 		}
+		actionCount := 5
+		if sel.Kind == "image" {
+			actionCount = 6
+		}
 		switch ks {
 		case "j", "down":
-			m.modalIdx = (m.modalIdx + 1) % 5
+			m.modalIdx = (m.modalIdx + 1) % actionCount
 		case "k", "up":
-			m.modalIdx = (m.modalIdx + 4) % 5
+			m.modalIdx = (m.modalIdx + actionCount - 1) % actionCount
 		case "r":
 			cp := *sel
 			m.replyTarget = &cp
@@ -1179,6 +1596,15 @@ func (m *AppModel) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				err := m.svc.Unsend(m.ctx, chatID, msgID)
 				return actionResultMsg{label: "Message unsent", err: err}
 			}
+		case "o":
+			if sel.Kind == "image" {
+				return m, m.openImageViewer(m.activeChatID, sel.ID)
+			}
+		case "g":
+			if sel.ReplyToID != "" {
+				m.modal = ModalNone
+				return m, m.jumpToMessageID(sel.ReplyToID)
+			}
 		case "enter":
 			switch m.modalIdx {
 			case 0:
@@ -1191,6 +1617,37 @@ func (m *AppModel) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return m.handleModalKey(tea.KeyPressMsg{Code: 'v', Text: "v"})
 			case 4:
 				return m.handleModalKey(tea.KeyPressMsg{Code: 'D', Text: "D"})
+			case 5:
+				if sel.Kind == "image" {
+					return m.handleModalKey(tea.KeyPressMsg{Code: 'o', Text: "o"})
+				}
+				if sel.ReplyToID != "" {
+					return m.handleModalKey(tea.KeyPressMsg{Code: 'g', Text: "g"})
+				}
+			case 6:
+				if sel.ReplyToID != "" {
+					return m.handleModalKey(tea.KeyPressMsg{Code: 'g', Text: "g"})
+				}
+			}
+		}
+		return m, nil
+
+	case ModalImageViewer:
+		switch ks {
+		case "esc", "q":
+			m.modal = ModalNone
+			return m, nil
+		case "left", "h":
+			return m, m.stepImageViewer(-1)
+		case "right", "l":
+			return m, m.stepImageViewer(1)
+		case "v":
+			chatID, msgID := m.viewerChatID, m.viewerMsgID
+			if chatID != "" && msgID != "" && m.svc != nil {
+				return m, func() tea.Msg {
+					p, err := m.svc.DownloadFile(m.ctx, chatID, msgID, "")
+					return downloadResultMsg{path: p, err: err}
+				}
 			}
 		}
 		return m, nil
@@ -1231,6 +1688,615 @@ func (m *AppModel) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+
+	case ModalStickerPicker:
+		stickers := m.availableStickers()
+		if len(stickers) == 0 || ks == "esc" || ks == "q" {
+			m.modal = ModalNone
+			return m, nil
+		}
+		switch ks {
+		case "j", "down":
+			m.modalIdx = (m.modalIdx + 1) % len(stickers)
+		case "k", "up":
+			m.modalIdx = (m.modalIdx + len(stickers) - 1) % len(stickers)
+		case "enter":
+			chosen := stickers[m.modalIdx]
+			m.modal = ModalNone
+			return m, m.sendStickerCmd(chosen.PackageID, chosen.StickerID)
+		}
+		return m, nil
+
+	case ModalChatActions:
+		chats := m.visibleChats()
+		if m.chatFocusIdx < 0 || m.chatFocusIdx >= len(chats) || ks == "esc" || ks == "q" {
+			m.modal = ModalNone
+			return m, nil
+		}
+		target := chats[m.chatFocusIdx]
+		switch ks {
+		case "j", "down":
+			m.modalIdx = (m.modalIdx + 1) % 3
+		case "k", "up":
+			m.modalIdx = (m.modalIdx + 2) % 3
+		case "o":
+			m.modal = ModalNone
+			cmd := m.openFocusedChat()
+			if layoutMode(m.width, m.height) == LayoutNarrow {
+				m.setFocus(FocusConversation)
+			}
+			return m, cmd
+		case "K":
+			m.modal = ModalNone
+			m.activeChatID = target.ID
+			m.detailsOpen = true
+			m.detailsScroll = 0
+			return m, m.loadDetailsCmd(target.ID)
+		case "r":
+			m.modal = ModalNone
+			return m, m.markChatReadCmd(target.ID)
+		case "enter":
+			switch m.modalIdx {
+			case 0:
+				return m.handleModalKey(tea.KeyPressMsg{Code: 'o', Text: "o"})
+			case 1:
+				return m.handleModalKey(tea.KeyPressMsg{Code: 'K', Text: "K"})
+			case 2:
+				return m.handleModalKey(tea.KeyPressMsg{Code: 'r', Text: "r"})
+			}
+		}
+		return m, nil
+
+	case ModalContacts:
+		contacts := m.filteredContacts()
+		switch ks {
+		case "esc":
+			m.searchInput.Blur()
+			m.modal = ModalNone
+			return m, nil
+		case "down", "ctrl+n":
+			if len(contacts) > 0 {
+				m.modalIdx = (m.modalIdx + 1) % len(contacts)
+			}
+			return m, nil
+		case "up", "ctrl+p":
+			if len(contacts) > 0 {
+				m.modalIdx = (m.modalIdx + len(contacts) - 1) % len(contacts)
+			}
+			return m, nil
+		case "enter":
+			if m.modalIdx >= 0 && m.modalIdx < len(contacts) {
+				c := contacts[m.modalIdx]
+				m.searchInput.Blur()
+				m.modal = ModalNone
+				foundIdx := -1
+				for i, existing := range m.chats {
+					if existing.ID == c.MID {
+						foundIdx = i
+						break
+					}
+				}
+				if foundIdx < 0 {
+					m.chats = append([]backend.Chat{{
+						ID:            c.MID,
+						Kind:          backend.ChatDirect,
+						Title:         c.Name,
+						AccentColorID: backend.AccentIDForMID(c.MID),
+					}}, m.chats...)
+					m.chatFilter = ""
+					m.chatUnreadOnly = false
+					m.chatFocusIdx = 0
+				} else {
+					m.chatFilter = ""
+					m.chatUnreadOnly = false
+					m.chatFocusIdx = foundIdx
+				}
+				return m, m.openFocusedChat()
+			}
+			m.searchInput.Blur()
+			m.modal = ModalNone
+			return m, nil
+		default:
+			var cmd tea.Cmd
+			m.searchInput, cmd = m.searchInput.Update(msg)
+			m.modalIdx = 0
+			return m, cmd
+		}
+
+	case ModalInvites:
+		if len(m.invites) == 0 || ks == "esc" || ks == "q" {
+			m.modal = ModalNone
+			return m, nil
+		}
+		if m.modalIdx >= len(m.invites) {
+			m.modalIdx = len(m.invites) - 1
+		}
+		inv := m.invites[m.modalIdx]
+		switch ks {
+		case "j", "down":
+			m.modalIdx = (m.modalIdx + 1) % len(m.invites)
+		case "k", "up":
+			m.modalIdx = (m.modalIdx + len(m.invites) - 1) % len(m.invites)
+		case "a", "enter":
+			m.modal = ModalNone
+			return m, func() tea.Msg {
+				err := m.svc.AcceptInvite(m.ctx, inv.ChatID)
+				if err != nil {
+					return actionResultMsg{err: err}
+				}
+				return invitesLoadedMsg{invites: nil}
+			}
+		case "x", "d":
+			m.modal = ModalNone
+			return m, func() tea.Msg {
+				err := m.svc.RejectInvite(m.ctx, inv.ChatID)
+				if err != nil {
+					return actionResultMsg{err: err}
+				}
+				return invitesLoadedMsg{invites: nil}
+			}
+		}
+		return m, nil
+
+	case ModalMsgSearch:
+		matches := m.filteredMsgMatches()
+		switch ks {
+		case "esc":
+			m.searchInput.Blur()
+			m.modal = ModalNone
+			return m, nil
+		case "down", "ctrl+n":
+			if len(matches) > 0 {
+				m.modalIdx = (m.modalIdx + 1) % len(matches)
+			}
+			return m, nil
+		case "up", "ctrl+p":
+			if len(matches) > 0 {
+				m.modalIdx = (m.modalIdx + len(matches) - 1) % len(matches)
+			}
+			return m, nil
+		case "enter":
+			m.searchInput.Blur()
+			m.modal = ModalNone
+			if m.modalIdx >= 0 && m.modalIdx < len(matches) {
+				m.msgFocusIdx = matches[m.modalIdx].Idx
+				m.ensureFocusVisible = true
+				return m, m.requestVisibleThumbnailsCmd()
+			}
+			return m, nil
+		default:
+			var cmd tea.Cmd
+			m.searchInput, cmd = m.searchInput.Update(msg)
+			m.modalIdx = 0
+			return m, cmd
+		}
 	}
 	return m, nil
+}
+
+const (
+	maxThumbCacheEntries     = 96
+	maxConcurrentThumbFetch  = 4
+	maxConcurrentThumbDecode = 2
+)
+
+func thumbKey(chatID, msgID string) string {
+	return chatID + "\x00" + msgID
+}
+
+func (m *AppModel) ensureThumbCache() {
+	if m.thumbCache == nil {
+		m.thumbCache = make(map[string]*thumbEntry)
+	}
+	if m.thumbLRU == nil {
+		m.thumbLRU = list.New()
+	}
+}
+
+func (m *AppModel) touchThumbEntry(entry *thumbEntry) {
+	if entry == nil || entry.lruElem == nil || m.thumbLRU == nil {
+		return
+	}
+	if m.thumbLRU.Front() != entry.lruElem {
+		m.thumbLRU.MoveToFront(entry.lruElem)
+	}
+}
+
+func (m *AppModel) getOrCreateThumbEntry(key string) *thumbEntry {
+	m.ensureThumbCache()
+	if entry := m.thumbCache[key]; entry != nil {
+		m.touchThumbEntry(entry)
+		return entry
+	}
+	entry := &thumbEntry{key: key}
+	entry.lruElem = m.thumbLRU.PushFront(entry)
+	m.thumbCache[key] = entry
+	for m.thumbLRU.Len() > maxThumbCacheEntries {
+		back := m.thumbLRU.Back()
+		if back == nil {
+			break
+		}
+		evict := back.Value.(*thumbEntry)
+		if evict == entry {
+			break
+		}
+		m.thumbLRU.Remove(back)
+		delete(m.thumbCache, evict.key)
+	}
+	return entry
+}
+
+func (m *AppModel) getThumbEntry(chatID, msgID string) *thumbEntry {
+	if m.thumbCache == nil {
+		return nil
+	}
+	entry := m.thumbCache[thumbKey(chatID, msgID)]
+	if entry != nil {
+		m.touchThumbEntry(entry)
+	}
+	return entry
+}
+
+func (m *AppModel) allocKittyID() uint32 {
+	id := m.nextKittyID
+	if id == 0 {
+		id = 1
+	}
+	m.nextKittyID = id + 1
+	if m.nextKittyID == 0 {
+		m.nextKittyID = 1
+	}
+	return id
+}
+
+type avatarEntry struct {
+	path        string
+	status      thumbStatus
+	listRows    []string
+	detailsRows []string
+}
+
+func (m *AppModel) storeAvatarResult(msg avatarLoadedMsg) {
+	if m.avatarCache == nil {
+		m.avatarCache = make(map[string]*avatarEntry)
+	}
+	if msg.err != nil {
+		m.avatarCache[msg.chatID] = &avatarEntry{path: msg.avatarPath, status: thumbFailed}
+		return
+	}
+	m.avatarCache[msg.chatID] = &avatarEntry{
+		path:        msg.avatarPath,
+		status:      thumbReady,
+		listRows:    msg.listRows,
+		detailsRows: msg.detailsRows,
+	}
+}
+
+func (m *AppModel) requestVisibleAvatarsCmd() tea.Cmd {
+	if m.svc == nil {
+		return nil
+	}
+	chats := m.visibleChats()
+	if len(chats) == 0 {
+		return nil
+	}
+	layout := ComputeLayout(m.width, m.height, m.detailsOpen, m.focus)
+	capacity := 12
+	if !layout.Chats.Empty() {
+		capacity = max(1, (layout.Chats.Dy()-2)/3)
+	}
+	start := 0
+	if m.chatFocusIdx >= capacity {
+		start = m.chatFocusIdx - capacity + 1
+	}
+	end := min(len(chats), start+capacity)
+	if m.avatarCache == nil {
+		m.avatarCache = make(map[string]*avatarEntry)
+	}
+	var cmds []tea.Cmd
+	fetchSem := m.thumbFetchSem
+	for i := start; i < end; i++ {
+		c := chats[i]
+		if c.AvatarPath == "" {
+			continue
+		}
+		if cur := m.avatarCache[c.ID]; cur != nil && cur.path == c.AvatarPath && cur.status != thumbMissing {
+			continue
+		}
+		m.avatarCache[c.ID] = &avatarEntry{path: c.AvatarPath, status: thumbLoading}
+		chatID := c.ID
+		avatarPath := c.AvatarPath
+		cmds = append(cmds, func() tea.Msg {
+			if fetchSem != nil {
+				select {
+				case fetchSem <- struct{}{}:
+				case <-m.ctx.Done():
+					return avatarLoadedMsg{chatID: chatID, avatarPath: avatarPath, err: m.ctx.Err()}
+				}
+			}
+			data, err := m.svc.DownloadAvatar(m.ctx, avatarPath)
+			if fetchSem != nil {
+				<-fetchSem
+			}
+			if err != nil {
+				return avatarLoadedMsg{chatID: chatID, avatarPath: avatarPath, err: err}
+			}
+			listRows, detailsRows, err := decodeAndRenderAvatar(data)
+			return avatarLoadedMsg{
+				chatID:      chatID,
+				avatarPath:  avatarPath,
+				listRows:    listRows,
+				detailsRows: detailsRows,
+				err:         err,
+			}
+		})
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *AppModel) storeThumbResult(msg thumbLoadedMsg) {
+	entry := m.getOrCreateThumbEntry(thumbKey(msg.chatID, msg.msgID))
+	if msg.err != nil {
+		entry.status = thumbFailed
+	} else {
+		entry.status = thumbReady
+		entry.single = msg.single
+		entry.album = msg.album
+		entry.srcW = msg.srcW
+		entry.srcH = msg.srcH
+	}
+}
+
+func (m *AppModel) storeViewerResult(msg viewerLoadedMsg) {
+	entry := m.getOrCreateThumbEntry(thumbKey(msg.chatID, msg.msgID))
+	entry.viewerProto = msg.proto
+	entry.viewerMaxW = msg.maxW
+	entry.viewerMaxH = msg.maxH
+	if msg.err != nil {
+		entry.viewerStatus = thumbFailed
+		return
+	}
+	entry.viewerStatus = thumbReady
+	entry.viewer = msg.block
+	if msg.srcW > 0 {
+		entry.srcW = msg.srcW
+	}
+	if msg.srcH > 0 {
+		entry.srcH = msg.srcH
+	}
+}
+
+func (m *AppModel) viewerImageBounds() (int, int) {
+	if m.width <= 0 || m.height <= 0 {
+		return 0, 0
+	}
+	w := min(m.width-4, max(36, m.width*85/100))
+	h := min(m.height-4, max(16, m.height*85/100))
+	return max(1, w-4), max(1, h-4)
+}
+
+func (m *AppModel) conversationImageIndices(chatID string) []int {
+	msgs := m.messages[chatID]
+	var out []int
+	for i, msg := range msgs {
+		if msg.Kind == "image" && msg.ID != "" {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+func (m *AppModel) openImageViewer(chatID, msgID string) tea.Cmd {
+	if chatID == "" || msgID == "" {
+		return nil
+	}
+	m.modal = ModalImageViewer
+	m.viewerChatID = chatID
+	m.viewerMsgID = msgID
+	return m.requestViewerImageCmd(chatID, msgID)
+}
+
+func (m *AppModel) stepImageViewer(delta int) tea.Cmd {
+	indices := m.conversationImageIndices(m.viewerChatID)
+	if len(indices) == 0 {
+		return nil
+	}
+	curPos := -1
+	msgs := m.messages[m.viewerChatID]
+	for pos, msgIdx := range indices {
+		if msgs[msgIdx].ID == m.viewerMsgID {
+			curPos = pos
+			break
+		}
+	}
+	if curPos < 0 {
+		curPos = 0
+	}
+	nextPos := max(0, min(len(indices)-1, curPos+delta))
+	if nextPos == curPos {
+		return nil
+	}
+	nextMsgIdx := indices[nextPos]
+	m.msgFocusIdx = nextMsgIdx
+	m.ensureFocusVisible = true
+	m.viewerMsgID = msgs[nextMsgIdx].ID
+	return m.requestViewerImageCmd(m.viewerChatID, m.viewerMsgID)
+}
+
+func (m *AppModel) requestViewerImageCmd(chatID, msgID string) tea.Cmd {
+	if m.svc == nil || chatID == "" || msgID == "" {
+		return nil
+	}
+	maxW, maxH := m.viewerImageBounds()
+	if maxW <= 0 || maxH <= 0 {
+		return nil
+	}
+	proto := m.imageProtocol
+	quality := m.imageQuality
+	entry := m.getOrCreateThumbEntry(thumbKey(chatID, msgID))
+	if entry.viewerStatus == thumbReady && entry.viewerProto == proto && entry.viewerMaxW == maxW && entry.viewerMaxH == maxH {
+		return nil
+	}
+	if entry.viewerStatus == thumbLoading && entry.viewerProto == proto && entry.viewerMaxW == maxW && entry.viewerMaxH == maxH {
+		return nil
+	}
+	entry.viewerStatus = thumbLoading
+	entry.viewerProto = proto
+	entry.viewerMaxW = maxW
+	entry.viewerMaxH = maxH
+
+	var imageID uint32
+	if proto == ProtoKitty {
+		imageID = m.allocKittyID()
+	}
+	fetchSem := m.thumbFetchSem
+	decodeSem := m.thumbDecodeSem
+	return func() tea.Msg {
+		if fetchSem != nil {
+			select {
+			case fetchSem <- struct{}{}:
+			case <-m.ctx.Done():
+				return viewerLoadedMsg{chatID: chatID, msgID: msgID, proto: proto, maxW: maxW, maxH: maxH, err: m.ctx.Err()}
+			}
+		}
+		data, err := m.svc.DownloadThumbnail(m.ctx, chatID, msgID)
+		if fetchSem != nil {
+			<-fetchSem
+		}
+		if err != nil {
+			return viewerLoadedMsg{chatID: chatID, msgID: msgID, proto: proto, maxW: maxW, maxH: maxH, err: err}
+		}
+		if decodeSem != nil {
+			select {
+			case decodeSem <- struct{}{}:
+			case <-m.ctx.Done():
+				return viewerLoadedMsg{chatID: chatID, msgID: msgID, proto: proto, maxW: maxW, maxH: maxH, err: m.ctx.Err()}
+			}
+			defer func() { <-decodeSem }()
+		}
+		block, sw, sh, err := decodeAndRenderViewerImage(data, proto, quality, maxW, maxH, imageID)
+		return viewerLoadedMsg{
+			chatID: chatID,
+			msgID:  msgID,
+			proto:  proto,
+			maxW:   maxW,
+			maxH:   maxH,
+			block:  block,
+			srcW:   sw,
+			srcH:   sh,
+			err:    err,
+		}
+	}
+}
+
+func (m *AppModel) requestVisibleThumbnailsCmd() tea.Cmd {
+	if m.svc == nil || m.activeChatID == "" || m.width <= 0 || m.height <= 0 {
+		return nil
+	}
+	chatID := m.activeChatID
+	msgs := m.messages[chatID]
+	if len(msgs) == 0 {
+		return nil
+	}
+	layout := ComputeLayout(m.width, m.height, m.detailsOpen, m.focus)
+	if layout.Conversation.Empty() {
+		return nil
+	}
+	inner := layout.Conversation.Inset(1)
+	if inner.Empty() {
+		return nil
+	}
+	compH := 3
+	if m.replyTarget != nil && m.replyTarget.ChatID == chatID {
+		compH = 4
+	}
+	compH = min(compH, max(1, inner.Dy()-2))
+	histH := max(0, inner.Dy()-compH)
+	if m.historyErr[chatID] != "" {
+		histH = max(0, histH-1)
+	}
+	if histH <= 0 {
+		return nil
+	}
+
+	indices := m.visibleImageIndices(chatID, msgs, inner.Dx(), histH)
+	if len(indices) == 0 {
+		return nil
+	}
+
+	var cmds []tea.Cmd
+	proto := m.imageProtocol
+	quality := m.imageQuality
+	fetchSem := m.thumbFetchSem
+	decodeSem := m.thumbDecodeSem
+	for _, idx := range indices {
+		msg := msgs[idx]
+		if msg.ID == "" {
+			continue
+		}
+		key := thumbKey(chatID, msg.ID)
+		if existing := m.thumbCache[key]; existing != nil && existing.status != thumbMissing {
+			m.touchThumbEntry(existing)
+			continue
+		}
+		entry := m.getOrCreateThumbEntry(key)
+		entry.status = thumbLoading
+
+		msgID := msg.ID
+		msgKind := msg.Kind
+		stkPkgID := msg.StickerPackageID
+		stkID := msg.StickerID
+		var singleID, albumID uint32
+		if proto == ProtoKitty {
+			singleID = m.allocKittyID()
+			albumID = m.allocKittyID()
+		}
+		cmds = append(cmds, func() tea.Msg {
+			if fetchSem != nil {
+				select {
+				case fetchSem <- struct{}{}:
+				case <-m.ctx.Done():
+					return thumbLoadedMsg{chatID: chatID, msgID: msgID, err: m.ctx.Err()}
+				}
+			}
+			var data []byte
+			var err error
+			if msgKind == "sticker" && stkID != "" {
+				data, err = m.svc.DownloadSticker(m.ctx, stkPkgID, stkID)
+			} else {
+				data, err = m.svc.DownloadThumbnail(m.ctx, chatID, msgID)
+			}
+			if fetchSem != nil {
+				<-fetchSem
+			}
+			if err != nil {
+				return thumbLoadedMsg{chatID: chatID, msgID: msgID, err: err}
+			}
+			if decodeSem != nil {
+				select {
+				case decodeSem <- struct{}{}:
+				case <-m.ctx.Done():
+					return thumbLoadedMsg{chatID: chatID, msgID: msgID, err: m.ctx.Err()}
+				}
+				defer func() { <-decodeSem }()
+			}
+			single, album, sw, sh, err := decodeAndRenderThumbnails(data, proto, quality, singleID, albumID)
+			return thumbLoadedMsg{
+				chatID: chatID,
+				msgID:  msgID,
+				single: single,
+				album:  album,
+				srcW:   sw,
+				srcH:   sh,
+				err:    err,
+			}
+		})
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
 }

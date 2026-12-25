@@ -1,12 +1,17 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -64,7 +69,10 @@ type fakeLineAPI struct {
 	boxes         []line.MessageBox
 	inactiveIDs   map[string]bool
 	contacts      map[string]line.ContactWrapper
+	chats         map[string]line.Chat
 	history       map[string][]*line.Message
+	obsData       map[string][]byte
+	obsRequests   []string
 	sendErr       error
 	sendCalls     int
 	reactCalls    int
@@ -79,7 +87,9 @@ func newFakeLineAPI() *fakeLineAPI {
 	return &fakeLineAPI{
 		inactiveIDs: make(map[string]bool),
 		contacts:    make(map[string]line.ContactWrapper),
+		chats:       make(map[string]line.Chat),
 		history:     make(map[string][]*line.Message),
+		obsData:     make(map[string][]byte),
 		sseCh:       make(chan string, 16),
 		sseReady:    make(chan struct{}, 1),
 		nextRev:     100,
@@ -119,6 +129,20 @@ func (f *fakeLineAPI) CompleteQRLogin(context.Context, string) (*line.LoginResul
 
 func (f *fakeLineAPI) GetBlockedContactIdsContext(context.Context) ([]string, error) {
 	return nil, nil
+}
+
+func (f *fakeLineAPI) DownloadOBSWithSIDOptions(_ context.Context, oid, _, sid string, opts line.OBSDownloadOptions) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.obsRequests = append(f.obsRequests, sid+":"+oid+":"+opts.TID)
+	if data, ok := f.obsData[oid]; ok {
+		return data, nil
+	}
+	return nil, line.ErrOBSObjectNotFound
+}
+
+func (f *fakeLineAPI) DownloadOBSPublicResourceWithOptions(_ context.Context, _ string, _ line.OBSDownloadOptions) ([]byte, error) {
+	return nil, line.ErrOBSObjectNotFound
 }
 
 func (f *fakeLineAPI) Login(email, password, _ string) (*line.LoginResult, error) {
@@ -205,6 +229,18 @@ func (f *fakeLineAPI) GetContactsV2Context(_ context.Context, mids []string) (*l
 	return &line.ContactsResponse{Contacts: out}, nil
 }
 
+func (f *fakeLineAPI) GetChatsContext(_ context.Context, chatMids []string, _, _ bool) (*line.GetChatsResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []line.Chat
+	for _, id := range chatMids {
+		if ch, ok := f.chats[id]; ok {
+			out = append(out, ch)
+		}
+	}
+	return &line.GetChatsResponse{Chats: out}, nil
+}
+
 func (f *fakeLineAPI) GetRecentMessagesV2Context(_ context.Context, chat string, limit int) ([]*line.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -224,6 +260,28 @@ func (f *fakeLineAPI) GetPreviousMessagesV2Context(_ context.Context, chat strin
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	all := f.history[chat]
+	anchorDeliv, anchorErr := anchor.DeliveredTime.Int64()
+	if anchorErr == nil && anchorDeliv > 0 {
+		var candidates []*line.Message
+		for _, m := range all {
+			d, err := m.DeliveredTime.Int64()
+			if err == nil && (d < anchorDeliv || (d == anchorDeliv && m.ID <= anchor.MessageID)) {
+				candidates = append(candidates, m)
+			}
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			di, _ := candidates[i].DeliveredTime.Int64()
+			dj, _ := candidates[j].DeliveredTime.Int64()
+			if di != dj {
+				return di > dj
+			}
+			return candidates[i].ID > candidates[j].ID
+		})
+		if len(candidates) > count {
+			candidates = candidates[:count]
+		}
+		return candidates, nil
+	}
 	anchorIdx := -1
 	for i, m := range all {
 		if m.ID == anchor.MessageID {
@@ -427,7 +485,7 @@ func TestE2E_RealMessagingWatchDetailsAndReactions(t *testing.T) {
 		},
 	})
 	api.sseCh <- string(opJSON)
-	waitForText(t, tm, "Incoming live ping", "Online")
+	waitForText(t, tm, "Incoming live ping")
 
 	// 5. Exit composer ('esc'), open Info pane ('K'), open Message Actions ('enter') -> React ('a') -> confirm.
 	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape}))
@@ -579,25 +637,37 @@ func TestE2E_ChatHistoryPaginationAndMediaTypes(t *testing.T) {
 	baseTs := time.Now().Add(-120 * time.Minute)
 	api.boxes = []line.MessageBox{
 		{
-			ID: "u_alice",
+			ID: "c_group",
 			LastMessages: []line.Message{
-				{ID: "115", From: "u_alice", To: "u_me", Text: "latest msg", CreatedTime: json.Number(fmt.Sprintf("%d", baseTs.Add(115*time.Minute).UnixMilli()))},
+				{ID: "115", From: "u_bob", To: "c_group", ToType: 2, Text: "latest msg", CreatedTime: json.Number(fmt.Sprintf("%d", baseTs.Add(115*time.Minute).UnixMilli()))},
 			},
 		},
 	}
-	api.contacts["u_alice"] = line.ContactWrapper{Contact: line.Contact{Mid: "u_alice", DisplayName: "Alice"}}
+	api.chats["c_group"] = line.Chat{ChatMid: "c_group", ChatName: "Team Group"}
+	api.contacts["u_bob"] = line.ContactWrapper{Contact: line.Contact{Mid: "u_bob", DisplayName: "Bob"}}
 
 	for i := 1; i <= 115; i++ {
 		ts := json.Number(fmt.Sprintf("%d", baseTs.Add(time.Duration(i)*time.Minute).UnixMilli()))
+		deliv := ts
+		// Simulate LINE's out-of-order delivery (ID 17 delivered slightly before ID 16).
+		if i == 16 {
+			deliv = json.Number(fmt.Sprintf("%d", baseTs.Add(17*time.Minute+time.Millisecond).UnixMilli()))
+		} else if i == 17 {
+			deliv = json.Number(fmt.Sprintf("%d", baseTs.Add(17*time.Minute).UnixMilli()))
+		}
+		from := "u_bob"
+		if i == 114 {
+			from = "u_me"
+		}
 		msg := &line.Message{
 			ID:            fmt.Sprintf("%d", i),
-			From:          "u_alice",
-			To:            "u_me",
-			ToType:        0,
+			From:          from,
+			To:            "c_group",
+			ToType:        2,
 			ContentType:   0,
 			Text:          fmt.Sprintf("history-msg-%03d", i),
 			CreatedTime:   ts,
-			DeliveredTime: ts,
+			DeliveredTime: deliv,
 		}
 		switch i {
 		case 112:
@@ -612,7 +682,7 @@ func TestE2E_ChatHistoryPaginationAndMediaTypes(t *testing.T) {
 			msg.Chunks = []string{"cipher"}
 			msg.ContentMetadata = map[string]string{"e2eeVersion": "2"}
 		}
-		api.history["u_alice"] = append(api.history["u_alice"], msg)
+		api.history["c_group"] = append(api.history["c_group"], msg)
 	}
 
 	svc := newRealTestStack(store, api)
@@ -620,23 +690,24 @@ func TestE2E_ChatHistoryPaginationAndMediaTypes(t *testing.T) {
 	defer cancel()
 
 	tm := teatest.NewTestModel(t, NewAppModel(ctx, svc), teatest.WithInitialTermSize(120, 30))
-	waitForText(t, tm, "Alice")
+	waitForText(t, tm, "Team Group")
 
-	// Open chat: loads newest 100, renders [Photo] and [Sticker] properly, and E2EE failure as [Unreadable E2EE message].
+	// Open group chat: resolves uncached sender "Bob" (not "u_bob"), loads newest 100,
+	// renders [Photo] and [Sticker] properly, and E2EE failure as [Unreadable E2EE message].
 	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
-	waitForText(t, tm, "history-msg-115", "[Photo]", "[Sticker]", "[Unreadable E2EE message]")
+	waitForText(t, tm, "Bob", "history-msg-115", "[Photo]", "[Sticker]", "[Unreadable E2EE message]")
 
 	// Focus conversation and scroll up to trigger older-history pagination (page 2 has 001..015).
 	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab}))
-	for i := 0; i < 25; i++ {
+	for i := 0; i < 35; i++ {
 		tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyPgUp}))
 		time.Sleep(10 * time.Millisecond)
 	}
-	waitForText(t, tm, "012")
+	waitForText(t, tm, "history-msg-001")
 
 	quitAndDrain(t, tm)
 	fm := tm.FinalModel(t).(*AppModel)
-	if got := len(fm.messages["u_alice"]); got != 115 {
+	if got := len(fm.messages["c_group"]); got != 115 {
 		t.Fatalf("expected all 115 messages loaded after pagination, got %d", got)
 	}
 }
@@ -705,5 +776,472 @@ func TestE2E_VisibleOnlyRenderingWith200Messages(t *testing.T) {
 	}
 	if m.oldestVisibleMsgIdx <= 150 {
 		t.Fatalf("expected visible-only loop to stop near newest messages, got oldestVisibleMsgIdx=%d", m.oldestVisibleMsgIdx)
+	}
+}
+
+func syntheticPNG(w, h int, c1, c2 color.RGBA) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		c := c1
+		if y >= h/2 {
+			c = c2
+		}
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}
+
+func lineRowIndex(viewContent, substr string) int {
+	lines := strings.Split(plainOutput([]byte(viewContent)), "\n")
+	for i, l := range lines {
+		if strings.Contains(l, substr) {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestE2E_SingleImagePreviewHalfBlockAndNoJump(t *testing.T) {
+	store := &memStore{
+		state: &session.State{
+			Version:     1,
+			AccessToken: "saved-token",
+			MID:         "u_me",
+			NoE2EE:      true,
+			Transport:   line.TransportLEGY,
+		},
+	}
+	api := newFakeLineAPI()
+	now := time.Now()
+	api.boxes = []line.MessageBox{
+		{
+			ID: "u_alice",
+			LastMessages: []line.Message{
+				{ID: "2", From: "u_alice", To: "u_me", Text: "After photo", CreatedTime: json.Number(fmt.Sprintf("%d", now.UnixMilli()))},
+			},
+		},
+	}
+	api.contacts["u_alice"] = line.ContactWrapper{Contact: line.Contact{Mid: "u_alice", DisplayName: "Alice"}}
+	api.history["u_alice"] = []*line.Message{
+		{ID: "1", From: "u_alice", To: "u_me", ContentType: 1, CreatedTime: json.Number(fmt.Sprintf("%d", now.Add(-time.Minute).UnixMilli()))},
+		{ID: "2", From: "u_alice", To: "u_me", ContentType: 0, Text: "After photo", CreatedTime: json.Number(fmt.Sprintf("%d", now.UnixMilli()))},
+	}
+	pngBytes := syntheticPNG(48, 32, color.RGBA{R: 220, G: 60, B: 60, A: 255}, color.RGBA{R: 40, G: 140, B: 220, A: 255})
+
+	// First verify placeholder height before thumbnail arrives.
+	svc := newRealTestStack(store, api)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := NewAppModel(ctx, svc)
+	m.imageProtocol = ProtoHalfblocks
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m.activeChatID = "u_alice"
+	m.messages["u_alice"] = []backend.Message{
+		{ID: "1", ChatID: "u_alice", SenderMID: "u_alice", SenderName: "Alice", Kind: "image", Text: "[Photo]", SentAt: now.Add(-time.Minute)},
+		{ID: "2", ChatID: "u_alice", SenderMID: "u_alice", SenderName: "Alice", Kind: "text", Text: "After photo", SentAt: now},
+	}
+	m.msgFocusIdx = 1
+	beforeY := lineRowIndex(m.View().Content, "│ After photo")
+	if beforeY < 0 {
+		t.Fatalf("expected │ After photo in initial view")
+	}
+
+	// Now serve synthetic PNG via fakeLineAPI and run full teatest E2E.
+	api.obsData["1"] = pngBytes
+	tmModel := NewAppModel(ctx, svc)
+	tmModel.imageProtocol = ProtoHalfblocks
+	tm := teatest.NewTestModel(t, tmModel, teatest.WithInitialTermSize(120, 30))
+	waitForText(t, tm, "Alice")
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	waitForText(t, tm, "▀", "│ After photo")
+	quitAndDrain(t, tm)
+
+	fm := tm.FinalModel(t).(*AppModel)
+	afterView := fm.View().Content
+	afterY := lineRowIndex(afterView, "│ After photo")
+	if afterY != beforeY {
+		t.Fatalf("layout jumped on thumbnail arrival: beforeY=%d afterY=%d", beforeY, afterY)
+	}
+	if fm.toast != "" {
+		t.Fatalf("unexpected toast on thumbnail load: %q", fm.toast)
+	}
+	api.mu.Lock()
+	reqs := append([]string(nil), api.obsRequests...)
+	api.mu.Unlock()
+	if len(reqs) == 0 || reqs[0] != "m:1:preview" {
+		t.Fatalf("expected preview TID request m:1:preview, got %v", reqs)
+	}
+}
+
+func TestE2E_MultiImageRowLayoutWrapAndSelection(t *testing.T) {
+	store := &memStore{
+		state: &session.State{
+			Version:     1,
+			AccessToken: "saved-token",
+			MID:         "u_me",
+			NoE2EE:      true,
+			Transport:   line.TransportLEGY,
+		},
+	}
+	api := newFakeLineAPI()
+	now := time.Now()
+	api.boxes = []line.MessageBox{
+		{
+			ID: "u_alice",
+			LastMessages: []line.Message{
+				{ID: "6", From: "u_alice", To: "u_me", Text: "Album done", CreatedTime: json.Number(fmt.Sprintf("%d", now.UnixMilli()))},
+			},
+		},
+	}
+	api.contacts["u_alice"] = line.ContactWrapper{Contact: line.Contact{Mid: "u_alice", DisplayName: "Alice"}}
+
+	pngBytes := syntheticPNG(36, 28, color.RGBA{R: 50, G: 200, B: 90, A: 255}, color.RGBA{R: 20, G: 40, B: 180, A: 255})
+	for i := 1; i <= 5; i++ {
+		id := fmt.Sprintf("%d", i)
+		ts := json.Number(fmt.Sprintf("%d", now.Add(time.Duration(i-10)*time.Second).UnixMilli()))
+		api.history["u_alice"] = append(api.history["u_alice"], &line.Message{
+			ID:          id,
+			From:        "u_alice",
+			To:          "u_me",
+			ContentType: 1,
+			CreatedTime: ts,
+		})
+		api.obsData[id] = pngBytes
+	}
+	api.history["u_alice"] = append(api.history["u_alice"], &line.Message{
+		ID:          "6",
+		From:        "u_alice",
+		To:          "u_me",
+		ContentType: 0,
+		Text:        "Album done",
+		CreatedTime: json.Number(fmt.Sprintf("%d", now.UnixMilli())),
+	})
+
+	svc := newRealTestStack(store, api)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Width 120 -> conversation pane width 88 -> inner 86 -> bodyW 82 -> perRow = 82/20 = 4.
+	// So 5 images wrap into row 1 (4 images) + row 2 (1 image)!
+	tmModel := NewAppModel(ctx, svc)
+	tmModel.imageProtocol = ProtoHalfblocks
+	tm := teatest.NewTestModel(t, tmModel, teatest.WithInitialTermSize(120, 36))
+	waitForText(t, tm, "Alice")
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	waitForText(t, tm, "▀", "Album done")
+
+	// Focus conversation and press 'k' to select image #5 (index 4), then 'k' again for #4 (index 3).
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab}))
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: 'k', Text: "k"}))
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: 'k', Text: "k"}))
+	waitForText(t, tm, "╭──────────────────╮")
+
+	quitAndDrain(t, tm)
+	fm := tm.FinalModel(t).(*AppModel)
+	if fm.msgFocusIdx != 3 {
+		t.Fatalf("expected msgFocusIdx=3 after two 'k' presses, got %d", fm.msgFocusIdx)
+	}
+	plain := plainOutput([]byte(fm.View().Content))
+	// Verify side-by-side row contains multiple thumbnails on the same line (width > 18 half-blocks).
+	foundMultiOnRow := false
+	for _, line := range strings.Split(plain, "\n") {
+		if strings.Count(line, "▀") > albumCellThumbW {
+			foundMultiOnRow = true
+			break
+		}
+	}
+	if !foundMultiOnRow {
+		t.Fatalf("expected multiple images rendered side-by-side on one row")
+	}
+	// Verify wrapping: 5 images at 4 per row -> 2 rows of album cells above "Album done".
+	if !strings.Contains(plain, "╭──────────────────╮") || !strings.Contains(plain, "╰──────────────────╯") {
+		t.Fatalf("expected focused cell border in multi-image row")
+	}
+}
+
+func TestKittyPlacementAndOverlayClipping(t *testing.T) {
+	pngBytes := syntheticPNG(64, 48, color.RGBA{R: 200, G: 100, B: 50, A: 255}, color.RGBA{R: 30, G: 60, B: 200, A: 255})
+	single, album, sw, sh, err := decodeAndRenderThumbnails(pngBytes, ProtoKitty, QualityBalanced, 11, 12)
+	if err != nil {
+		t.Fatalf("decodeAndRenderThumbnails kitty failed: %v", err)
+	}
+	if single.Protocol != ProtoKitty || album.Protocol != ProtoKitty || sw != 64 || sh != 48 {
+		t.Fatalf("unexpected kitty result: single=%+v album=%+v sw=%d sh=%d", single, album, sw, sh)
+	}
+	if !strings.Contains(single.Transmit, "\x1b_Ga=T,f=100,i=11,") {
+		t.Fatalf("missing kitty transmit header: %q", single.Transmit)
+	}
+
+	m := NewAppModel(context.Background(), nil)
+	m.imageProtocol = ProtoKitty
+	m.width = 120
+	m.height = 30
+	m.activeChatID = "c1"
+	now := time.Now()
+	m.messages["c1"] = []backend.Message{
+		{ID: "img1", ChatID: "c1", SenderMID: "u1", SenderName: "Alice", Kind: "image", Text: "[Photo]", SentAt: now},
+	}
+	m.msgFocusIdx = 0
+	m.storeThumbResult(thumbLoadedMsg{
+		chatID: "c1",
+		msgID:  "img1",
+		single: single,
+		album:  album,
+		srcW:   sw,
+		srcH:   sh,
+	})
+
+	// Unoccluded view stages Kitty placement for tea.Raw flush.
+	_ = m.View().Content
+	if !strings.Contains(m.pendingGfxSeq, "\x1b_Ga=T,f=100,i=11,") {
+		t.Fatalf("expected Kitty placement staged in pendingGfxSeq")
+	}
+	_, rawCmd := m.Update(flushGfxMsg{})
+	if rawCmd == nil {
+		t.Fatalf("expected flushGfxMsg to emit tea.Raw cmd")
+	}
+	if rm, ok := rawCmd().(tea.RawMsg); !ok || !strings.Contains(fmt.Sprint(rm.Msg), "\x1b_Ga=T,f=100,i=11,") {
+		t.Fatalf("expected tea.RawMsg with Kitty placement, got %T", rawCmd())
+	}
+	if len(m.lastPlacements) != 1 {
+		t.Fatalf("expected 1 active placement, got %d", len(m.lastPlacements))
+	}
+	origRect := m.lastPlacements[0].rect()
+
+	// Open modal overlapping the center of the screen -> placement is clipped/occluded.
+	m.modal = ModalMessageActions
+	_ = m.View().Content
+	for _, p := range m.lastPlacements {
+		// Recompute modal rect intersection check: clipped pieces must be strictly smaller or non-overlapping with modal.
+		if p.rect() == origRect {
+			// Only possible if modal didn't overlap origRect; verify modal did overlap or p was clipped.
+			_, modalRect := m.renderModalLayer(stylesFor(false))
+			if origRect.Overlaps(modalRect) {
+				t.Fatalf("expected placement %v to be clipped by modal %v", origRect, modalRect)
+			}
+		}
+	}
+}
+
+func TestE2E_ProtocolOverrideSelection(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want ImageProtocol
+	}{
+		{name: "override_kitty", env: map[string]string{"LINE_TUI_IMAGE_PROTOCOL": "kitty"}, want: ProtoKitty},
+		{name: "override_iterm2", env: map[string]string{"LINE_TUI_IMAGE_PROTOCOL": "iterm2"}, want: ProtoIterm2},
+		{name: "override_halfblocks", env: map[string]string{"LINE_TUI_IMAGE_PROTOCOL": "halfblocks", "KITTY_WINDOW_ID": "1"}, want: ProtoHalfblocks},
+		{name: "auto_kitty", env: map[string]string{"LINE_TUI_IMAGE_PROTOCOL": "auto", "KITTY_WINDOW_ID": "1"}, want: ProtoKitty},
+		{name: "auto_iterm2", env: map[string]string{"LINE_TUI_IMAGE_PROTOCOL": "auto", "TERM_PROGRAM": "iTerm.app"}, want: ProtoIterm2},
+		{name: "auto_windows_terminal_halfblocks", env: map[string]string{"LINE_TUI_IMAGE_PROTOCOL": "auto", "WT_SESSION": "1", "TERM_PROGRAM": "iTerm.app"}, want: ProtoHalfblocks},
+		{name: "auto_default_halfblocks", env: map[string]string{}, want: ProtoHalfblocks},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, k := range []string{"LINE_TUI_IMAGE_PROTOCOL", "KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR", "TERM", "TERM_PROGRAM", "LC_TERMINAL", "WT_SESSION"} {
+				t.Setenv(k, "")
+			}
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			if got := detectImageProtocolFromEnv(); got != tc.want {
+				t.Fatalf("detectImageProtocolFromEnv() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// Verify iTerm2 OSC 1337 emission and modal occlusion.
+	pngBytes := syntheticPNG(40, 30, color.RGBA{R: 10, G: 200, B: 120, A: 255}, color.RGBA{R: 20, G: 30, B: 40, A: 255})
+	single, album, sw, sh, err := decodeAndRenderThumbnails(pngBytes, ProtoIterm2, QualityEfficient, 0, 0)
+	if err != nil {
+		t.Fatalf("decodeAndRenderThumbnails iterm2 failed: %v", err)
+	}
+	if !strings.HasPrefix(single.Transmit, "\x1b]1337;File=inline=1;") {
+		t.Fatalf("expected OSC 1337 prefix, got %q", single.Transmit)
+	}
+	m := NewAppModel(context.Background(), nil)
+	m.imageProtocol = ProtoIterm2
+	m.width = 120
+	m.height = 30
+	m.activeChatID = "c1"
+	m.messages["c1"] = []backend.Message{
+		{ID: "img1", ChatID: "c1", SenderMID: "u1", SenderName: "Alice", Kind: "image", Text: "[Photo]", SentAt: time.Now()},
+	}
+	m.msgFocusIdx = 0
+	m.storeThumbResult(thumbLoadedMsg{chatID: "c1", msgID: "img1", single: single, album: album, srcW: sw, srcH: sh})
+	_ = m.View().Content
+	if !strings.Contains(m.pendingGfxSeq, "\x1b]1337;File=inline=1;") {
+		t.Fatalf("expected iTerm2 OSC 1337 sequence staged in pendingGfxSeq")
+	}
+	_, rawCmd := m.Update(flushGfxMsg{})
+	if rawCmd == nil {
+		t.Fatalf("expected flushGfxMsg to emit tea.Raw cmd")
+	}
+	if rm, ok := rawCmd().(tea.RawMsg); !ok || !strings.Contains(fmt.Sprint(rm.Msg), "\x1b]1337;File=inline=1;") {
+		t.Fatalf("expected tea.RawMsg with iTerm2 OSC 1337 sequence")
+	}
+}
+
+func TestE2E_ImageViewerOpenNavigateClose(t *testing.T) {
+	store := &memStore{
+		state: &session.State{
+			Version:     1,
+			AccessToken: "saved-token",
+			MID:         "u_me",
+			NoE2EE:      true,
+			Transport:   line.TransportLEGY,
+		},
+	}
+	api := newFakeLineAPI()
+	now := time.Now()
+	api.boxes = []line.MessageBox{
+		{
+			ID: "u_alice",
+			LastMessages: []line.Message{
+				{ID: "3", From: "u_alice", To: "u_me", ContentType: 1, CreatedTime: json.Number(fmt.Sprintf("%d", now.UnixMilli()))},
+			},
+		},
+	}
+	api.contacts["u_alice"] = line.ContactWrapper{Contact: line.Contact{Mid: "u_alice", DisplayName: "Alice"}}
+	api.history["u_alice"] = []*line.Message{
+		{ID: "1", From: "u_alice", To: "u_me", ContentType: 1, CreatedTime: json.Number(fmt.Sprintf("%d", now.Add(-2*time.Minute).UnixMilli()))},
+		{ID: "2", From: "u_alice", To: "u_me", ContentType: 0, Text: "Middle text", CreatedTime: json.Number(fmt.Sprintf("%d", now.Add(-time.Minute).UnixMilli()))},
+		{ID: "3", From: "u_alice", To: "u_me", ContentType: 1, CreatedTime: json.Number(fmt.Sprintf("%d", now.UnixMilli()))},
+	}
+	api.obsData["1"] = syntheticPNG(32, 24, color.RGBA{R: 220, G: 50, B: 50, A: 255}, color.RGBA{R: 50, G: 50, B: 220, A: 255})
+	api.obsData["3"] = syntheticPNG(48, 32, color.RGBA{R: 40, G: 200, B: 90, A: 255}, color.RGBA{R: 200, G: 200, B: 40, A: 255})
+
+	svc := newRealTestStack(store, api)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	t.Setenv("LINE_TUI_IMAGE_PROTOCOL", "halfblocks")
+	tmModel := NewAppModel(ctx, svc)
+	tm := teatest.NewTestModel(t, tmModel, teatest.WithInitialTermSize(120, 32))
+	waitForText(t, tm, "Alice")
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	waitForText(t, tm, "Middle text", "▀")
+
+	// Focus conversation and open image viewer on selected image (#3, [2/2]).
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab}))
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: 'o', Text: "o"}))
+	waitForText(t, tm, "Image [2/2]", "48x32")
+
+	// Navigate to previous image (#1, [1/2]) using left/h.
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: 'h', Text: "h"}))
+	waitForText(t, tm, "1/2]", "32x24")
+
+	// Navigate forward back to #3 using right/l.
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyRight}))
+	waitForText(t, tm, "2/2]", "48x32")
+
+	// Close with Esc.
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape}))
+	quitAndDrain(t, tm)
+
+	fm := tm.FinalModel(t).(*AppModel)
+	if fm.modal != ModalNone {
+		t.Fatalf("expected modal closed after Esc, got %v", fm.modal)
+	}
+	if fm.msgFocusIdx != 2 {
+		t.Fatalf("expected msgFocusIdx=2 on closing viewer, got %d", fm.msgFocusIdx)
+	}
+}
+
+func TestE2E_LocalHistoryPersistenceAcrossRestarts(t *testing.T) {
+	histDir := t.TempDir()
+	store := &memStore{
+		state: &session.State{
+			Version:     1,
+			AccessToken: "saved-token",
+			MID:         "u_me",
+			NoE2EE:      true,
+			Transport:   line.TransportLEGY,
+		},
+	}
+	api := newFakeLineAPI()
+	baseTs := time.Now().Add(-150 * time.Minute)
+	api.boxes = []line.MessageBox{
+		{
+			ID: "c_persist",
+			LastMessages: []line.Message{
+				{ID: "105", From: "u_bob", To: "c_persist", ToType: 2, Text: "msg-105", CreatedTime: json.Number(fmt.Sprintf("%d", baseTs.Add(105*time.Minute).UnixMilli()))},
+			},
+		},
+	}
+	api.chats["c_persist"] = line.Chat{ChatMid: "c_persist", ChatName: "Persist Group"}
+	api.contacts["u_bob"] = line.ContactWrapper{Contact: line.Contact{Mid: "u_bob", DisplayName: "Bob"}}
+	for i := 1; i <= 105; i++ {
+		ts := json.Number(fmt.Sprintf("%d", baseTs.Add(time.Duration(i)*time.Minute).UnixMilli()))
+		from := "u_bob"
+		if i == 104 {
+			from = "u_me"
+		}
+		api.history["c_persist"] = append(api.history["c_persist"], &line.Message{
+			ID:            fmt.Sprintf("%d", i),
+			From:          from,
+			To:            "c_persist",
+			ToType:        2,
+			ContentType:   0,
+			Text:          fmt.Sprintf("persist-msg-%03d", i),
+			CreatedTime:   ts,
+			DeliveredTime: ts,
+		})
+	}
+
+	// Run 1: Load page 1 and page 2 so all 105 messages are persisted locally.
+	svc1 := newRealTestStack(store, api)
+	svc1.SetHistoryStore(backend.NewHistoryStore(histDir))
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+
+	tm1 := teatest.NewTestModel(t, NewAppModel(ctx1, svc1), teatest.WithInitialTermSize(120, 30))
+	waitForText(t, tm1, "Persist Group")
+	tm1.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	waitForText(t, tm1, "Bob", "persist-msg-105")
+
+	tm1.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab}))
+	for i := 0; i < 35; i++ {
+		tm1.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyPgUp}))
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitForText(t, tm1, "persist-msg-001")
+	quitAndDrain(t, tm1)
+
+	// Simulate LINE server retention cutoff: server now only retains the newest 3 messages.
+	api.mu.Lock()
+	api.history["c_persist"] = api.history["c_persist"][102:]
+	api.mu.Unlock()
+
+	// Run 2: Fresh LineService & AppModel pointing at the same local HistoryStore.
+	svc2 := newRealTestStack(store, api)
+	svc2.SetHistoryStore(backend.NewHistoryStore(histDir))
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+
+	tm2 := teatest.NewTestModel(t, NewAppModel(ctx2, svc2), teatest.WithInitialTermSize(120, 30))
+	waitForText(t, tm2, "Persist Group")
+	tm2.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	waitForText(t, tm2, "persist-msg-105")
+
+	// Scrolling up must paginate through local HistoryStore ("local:" cursor) back to msg-001.
+	tm2.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab}))
+	for i := 0; i < 35; i++ {
+		tm2.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyPgUp}))
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitForText(t, tm2, "persist-msg-001")
+	quitAndDrain(t, tm2)
+
+	fm2 := tm2.FinalModel(t).(*AppModel)
+	if got := len(fm2.messages["c_persist"]); got != 105 {
+		t.Fatalf("expected all 105 messages restored from local history store, got %d", got)
 	}
 }

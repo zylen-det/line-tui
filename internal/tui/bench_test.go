@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"image/color"
 	"testing"
 	"time"
 
@@ -72,6 +73,40 @@ func BenchmarkView_160x45(b *testing.B) {
 func BenchmarkView_80x24(b *testing.B) {
 	m := newBenchmarkModel(80, 24)
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = m.View()
+	}
+}
+
+func BenchmarkView_WithImages_160x45(b *testing.B) {
+	m := newBenchmarkModel(160, 45)
+	m.imageProtocol = ProtoHalfblocks
+	chatID := m.activeChatID
+	msgs := m.messages[chatID]
+	pngBytes := syntheticPNG(48, 32, color.RGBA{R: 180, G: 80, B: 60, A: 255}, color.RGBA{R: 40, G: 120, B: 200, A: 255})
+	single, album, sw, sh, err := decodeAndRenderThumbnails(pngBytes, ProtoHalfblocks, QualityBalanced, 0, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	now := time.Unix(1700005000, 0)
+	for i := len(msgs) - 6; i < len(msgs)-1; i++ {
+		msgs[i].Kind = "image"
+		msgs[i].Text = "[Photo]"
+		msgs[i].SenderMID = "u_album"
+		msgs[i].SenderName = "Album Sender"
+		msgs[i].SentAt = now.Add(time.Duration(i) * time.Second)
+		m.storeThumbResult(thumbLoadedMsg{
+			chatID: chatID,
+			msgID:  msgs[i].ID,
+			single: single,
+			album:  album,
+			srcW:   sw,
+			srcH:   sh,
+		})
+	}
+	m.Update(tea.WindowSizeMsg{Width: 160, Height: 45})
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

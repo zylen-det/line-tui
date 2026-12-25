@@ -2,8 +2,11 @@ package tui
 
 import (
 	"fmt"
+	"hash/fnv"
 	"image"
 	"strings"
+	"time"
+	"unicode"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -23,6 +26,7 @@ func (m *AppModel) View() tea.View {
 	v.MouseMode = tea.MouseModeCellMotion
 	v.WindowTitle = "line-tui"
 
+	m.lastPlacements = nil
 	if m.width <= 0 || m.height <= 0 {
 		return v
 	}
@@ -42,11 +46,16 @@ func (m *AppModel) View() tea.View {
 	statusStr := m.renderStatusBar(layout.Status, styles)
 
 	var panes []string
+	var placements []inlinePlacement
+	var histRect image.Rectangle
 	if !layout.Chats.Empty() {
 		panes = append(panes, m.renderChatsPane(layout.Chats, styles))
 	}
 	if !layout.Conversation.Empty() {
-		panes = append(panes, m.renderConversationPane(layout.Conversation, styles))
+		convStr, convPlacements, hr := m.renderConversationPane(layout.Conversation, styles)
+		panes = append(panes, convStr)
+		placements = convPlacements
+		histRect = hr
 	}
 	if !layout.Details.Empty() {
 		panes = append(panes, m.renderDetailsPane(layout.Details, styles))
@@ -60,22 +69,50 @@ func (m *AppModel) View() tea.View {
 	}
 	base := lipgloss.JoinVertical(lipgloss.Left, statusStr, body)
 
-	if m.modal == ModalNone && m.toast == "" {
-		v.SetContent(base)
-		return v
+	var modalRect, toastRect image.Rectangle
+	var viewerPlacements []inlinePlacement
+	content := base
+	if m.modal != ModalNone || m.toast != "" {
+		// Overlay modal and/or toast using at most 3 layers total.
+		root := lipgloss.NewLayer(base).X(0).Y(0).Z(0)
+		if m.modal != ModalNone {
+			if m.modal == ModalImageViewer {
+				ml, mr, vp := m.buildImageViewerModal(modalStyles)
+				if ml != nil {
+					root.AddLayers(ml)
+					modalRect = mr
+					viewerPlacements = vp
+				}
+			} else if ml, mr := m.renderModalLayer(modalStyles); ml != nil {
+				root.AddLayers(ml)
+				modalRect = mr
+			}
+		}
+		if m.toast != "" {
+			tl, tr := m.renderToastLayer(modalStyles)
+			root.AddLayers(tl)
+			toastRect = tr
+		}
+		content = lipgloss.NewCompositor(root).Render()
 	}
 
-	// Overlay modal and/or toast using at most 3 layers total.
-	root := lipgloss.NewLayer(base).X(0).Y(0).Z(0)
-	if m.modal != ModalNone {
-		if ml := m.renderModalLayer(modalStyles); ml != nil {
-			root.AddLayers(ml)
+	m.pendingGfxSeq = ""
+	if m.imageProtocol != ProtoHalfblocks || len(m.activeKittyIDs) > 0 {
+		var clipped []inlinePlacement
+		if len(placements) > 0 {
+			clipped = append(clipped, clipInlinePlacementsWithOverlay(placements, histRect, modalRect, toastRect)...)
+		}
+		if len(viewerPlacements) > 0 {
+			clipped = append(clipped, clipInlinePlacementsWithOverlay(viewerPlacements, modalRect.Inset(1), toastRect)...)
+		}
+		if len(clipped) > 0 || len(m.activeKittyIDs) > 0 {
+			m.lastPlacements = clipped
+			gfxSeq, nextIDs := formatGraphicsOverlay(clipped, m.activeKittyIDs)
+			m.activeKittyIDs = nextIDs
+			m.pendingGfxSeq = gfxSeq
 		}
 	}
-	if m.toast != "" {
-		root.AddLayers(m.renderToastLayer(modalStyles))
-	}
-	v.SetContent(lipgloss.NewCompositor(root).Render())
+	v.SetContent(content)
 	return v
 }
 
@@ -144,7 +181,11 @@ func (m *AppModel) renderStatusBar(rect image.Rectangle, styles renderStyles) st
 
 func (m *AppModel) renderChatsPane(rect image.Rectangle, styles renderStyles) string {
 	title := "Chats"
-	if strings.TrimSpace(m.chatFilter) != "" {
+	if m.chatUnreadOnly && strings.TrimSpace(m.chatFilter) != "" {
+		title = fmt.Sprintf("Chats [Unread] (%s)", m.chatFilter)
+	} else if m.chatUnreadOnly {
+		title = "Chats [Unread]"
+	} else if strings.TrimSpace(m.chatFilter) != "" {
 		title = fmt.Sprintf("Chats (%s)", m.chatFilter)
 	}
 	inner := rect.Inset(1)
@@ -171,7 +212,7 @@ func (m *AppModel) renderChatsPane(rect image.Rectangle, styles renderStyles) st
 		return framePane(title, "", m.focus == FocusChats, rect.Dx(), rect.Dy(), lines, styles)
 	}
 
-	const rowH = 2
+	const rowH = 3
 	capacity := max(0, (h-len(lines))/rowH)
 	if capacity == 0 {
 		return framePane(title, "", m.focus == FocusChats, rect.Dx(), rect.Dy(), lines, styles)
@@ -184,68 +225,159 @@ func (m *AppModel) renderChatsPane(rect image.Rectangle, styles renderStyles) st
 
 	for i := start; i < min(len(chats), start+capacity); i++ {
 		c := chats[i]
-		isSelected := i == m.chatFocusIdx || c.ID == m.activeChatID
+		isFocused := i == m.chatFocusIdx
+		isActive := c.ID == m.activeChatID
 
-		ts := formatChatTimestamp(c.LastMessageAt)
-		badge := ""
-		if c.UnreadCount > 0 {
-			badge = fmt.Sprintf(" (%d)", c.UnreadCount)
+		avatarW := min(6, w)
+		var avatarRows []string
+		if avatarW == 6 && m.avatarCache != nil {
+			if ae := m.avatarCache[c.ID]; ae != nil && ae.status == thumbReady && len(ae.listRows) == rowH {
+				avatarRows = ae.listRows
+			}
 		}
-		rightText := ts + badge
-		rightW := displayWidth(rightText)
-		titleW := max(1, w-rightW-1)
-		titleStr := ansi.Truncate(c.Title, titleW, "…")
+		if len(avatarRows) == 0 {
+			avatarRows = renderChatAvatarLines(c.ID, c.Title, avatarW, rowH, styles)
+		}
+		gapW := 0
+		if w > avatarW {
+			gapW = 1
+		}
+		textW := max(0, w-avatarW-gapW)
 
 		tStyle := styles.Emphasis
-		tsStyle := styles.Muted
-		bStyle := styles.Accent
-		pStyle := styles.Muted
+		pStyle := styles.Panel
+		mStyle := styles.Muted
 		bgStyle := styles.Panel
-		if isSelected {
-			tStyle = styles.SelectedEmphasis
-			tsStyle = styles.SelectedMuted
-			bStyle = styles.SelectedAccent
-			pStyle = styles.SelectedMuted
+		if isActive {
+			tStyle = styles.Accent
+		}
+		if isFocused {
 			bgStyle = styles.Selected
-		}
-
-		// Line 1: title + gap + timestamp + unread badge
-		var l1 strings.Builder
-		l1.WriteString(tStyle.Render(titleStr))
-		tw := displayWidth(titleStr)
-		gap := max(0, w-tw-rightW)
-		if gap > 0 {
-			l1.WriteString(bgStyle.Render(strings.Repeat(" ", gap)))
-		}
-		if ts != "" {
-			l1.WriteString(tsStyle.Render(ts))
-		}
-		if badge != "" {
-			l1.WriteString(bStyle.Render(badge))
-		}
-		lines = append(lines, l1.String())
-
-		// Line 2: preview
-		if len(lines) < h {
-			prev := strings.ReplaceAll(c.LastMessage, "\n", " ")
-			if prev == "" {
-				switch c.Kind {
-				case backend.ChatGroup:
-					prev = "Group"
-				case backend.ChatRoom:
-					prev = "Room"
-				default:
-					prev = "Direct chat"
-				}
+			pStyle = styles.Selected
+			mStyle = styles.SelectedMuted
+			if isActive {
+				tStyle = styles.SelectedAccent
+			} else {
+				tStyle = styles.SelectedEmphasis
 			}
-			lines = append(lines, renderLine(pStyle, prev, w))
+		}
+
+		prev := strings.ReplaceAll(c.LastMessage, "\n", " ")
+		if prev == "" {
+			switch c.Kind {
+			case backend.ChatGroup:
+				prev = "Group"
+			case backend.ChatRoom:
+				prev = "Room"
+			default:
+				prev = "Direct chat"
+			}
+		}
+
+		meta := chatMetadataLine(c.LastMessageAt, c.UnreadCount)
+		rowTexts := [3]string{c.Title, prev, meta}
+		rowStyles := [3]lipgloss.Style{tStyle, pStyle, mStyle}
+
+		for r := 0; r < rowH && len(lines) < h; r++ {
+			var row strings.Builder
+			if r < len(avatarRows) {
+				row.WriteString(avatarRows[r])
+			}
+			if gapW > 0 {
+				row.WriteString(bgStyle.Render(" "))
+			}
+			if textW > 0 {
+				row.WriteString(renderLine(rowStyles[r], rowTexts[r], textW))
+			}
+			lines = append(lines, row.String())
 		}
 	}
 
 	return framePane(title, "", m.focus == FocusChats, rect.Dx(), rect.Dy(), lines, styles)
 }
 
-func (m *AppModel) renderConversationPane(rect image.Rectangle, styles renderStyles) string {
+var chatAvatarPalette = [][2]rgb{
+	{{42, 122, 142}, {22, 63, 75}},
+	{{159, 83, 103}, {76, 38, 49}},
+	{{87, 137, 79}, {39, 66, 36}},
+	{{154, 113, 54}, {72, 51, 23}},
+}
+
+func chatAvatarInitials(name string) string {
+	fields := strings.Fields(name)
+	if len(fields) == 0 {
+		return "?"
+	}
+	initials := make([]rune, 0, 2)
+	for _, field := range fields {
+		for _, v := range field {
+			initials = append(initials, unicode.ToUpper(v))
+			break
+		}
+		if len(initials) == 2 {
+			break
+		}
+	}
+	return string(initials)
+}
+
+func renderChatAvatarLines(seed, name string, w, h int, styles renderStyles) []string {
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(seed))
+	_, _ = hash.Write([]byte{0})
+	_, _ = hash.Write([]byte(name))
+	colors := chatAvatarPalette[int(hash.Sum32())%len(chatAvatarPalette)]
+
+	fillSt := lipgloss.NewStyle().Foreground(rgba(colors[0])).Background(rgba(colors[1]))
+	initSt := lipgloss.NewStyle().Foreground(rgba(textColor)).Background(rgba(colors[1])).Bold(true)
+	if styles.Dim {
+		fillSt = fillSt.Faint(true)
+		initSt = initSt.Faint(true)
+	}
+
+	initials := ansi.Truncate(chatAvatarInitials(name), w, "")
+	initW := displayWidth(initials)
+	initX := centeredX(w, initW)
+	initY := h / 2
+
+	fillRow := fillSt.Render(strings.Repeat("░", w))
+	rows := make([]string, h)
+	for r := 0; r < h; r++ {
+		if r != initY || initials == "" {
+			rows[r] = fillRow
+			continue
+		}
+		leftW := initX
+		rightW := max(0, w-leftW-initW)
+		var b strings.Builder
+		if leftW > 0 {
+			b.WriteString(fillSt.Render(strings.Repeat("░", leftW)))
+		}
+		b.WriteString(initSt.Render(initials))
+		if rightW > 0 {
+			b.WriteString(fillSt.Render(strings.Repeat("░", rightW)))
+		}
+		rows[r] = b.String()
+	}
+	return rows
+}
+
+func chatMetadataLine(tsMs int64, unread int) string {
+	ts := formatChatTimestamp(tsMs)
+	switch {
+	case ts != "" && unread > 0:
+		return fmt.Sprintf("%s • %d unread", ts, unread)
+	case unread > 0:
+		return fmt.Sprintf("%d unread", unread)
+	default:
+		return ts
+	}
+}
+
+func (m *AppModel) renderConversationPane(rect image.Rectangle, styles renderStyles) (string, []inlinePlacement, image.Rectangle) {
 	title := "Conversation"
 	if ac := m.activeChat(); ac != nil && ac.Title != "" {
 		title = ac.Title
@@ -257,7 +389,7 @@ func (m *AppModel) renderConversationPane(rect image.Rectangle, styles renderSty
 	focused := m.focus == FocusConversation || m.focus == FocusComposer
 	inner := rect.Inset(1)
 	if inner.Empty() {
-		return framePane(title, rightBadge, focused, rect.Dx(), rect.Dy(), nil, styles)
+		return framePane(title, rightBadge, focused, rect.Dx(), rect.Dy(), nil, styles), nil, image.Rectangle{}
 	}
 
 	w := inner.Dx()
@@ -268,7 +400,7 @@ func (m *AppModel) renderConversationPane(rect image.Rectangle, styles renderSty
 		msg := "Select a chat to start messaging"
 		mw := min(w, displayWidth(msg))
 		lines[h/2] = strings.Repeat(" ", centeredX(w, mw)) + renderLine(styles.Muted, msg, mw)
-		return framePane(title, rightBadge, focused, rect.Dx(), rect.Dy(), lines, styles)
+		return framePane(title, rightBadge, focused, rect.Dx(), rect.Dy(), lines, styles), nil, image.Rectangle{}
 	}
 
 	compH := 3
@@ -279,6 +411,9 @@ func (m *AppModel) renderConversationPane(rect image.Rectangle, styles renderSty
 	histH := max(0, h-compH)
 
 	lines := make([]string, 0, h)
+	var placements []inlinePlacement
+	var histRect image.Rectangle
+	var availH int
 
 	// History area
 	if histH > 0 {
@@ -287,7 +422,8 @@ func (m *AppModel) renderConversationPane(rect image.Rectangle, styles renderSty
 			lines = append(lines, renderLine(styles.Error, errStr, w))
 			errLines = 1
 		}
-		availH := max(0, histH-errLines)
+		availH = max(0, histH-errLines)
+		histRect = image.Rect(inner.Min.X, inner.Min.Y+errLines, inner.Max.X, inner.Min.Y+errLines+availH)
 		msgs := m.messages[m.activeChatID]
 		if len(msgs) == 0 {
 			emptyText := "No messages"
@@ -303,7 +439,8 @@ func (m *AppModel) renderConversationPane(rect image.Rectangle, styles renderSty
 				}
 			}
 		} else {
-			histLines := m.renderVisibleMessages(m.activeChatID, msgs, w, availH, styles)
+			histLines, histPlacements := m.renderVisibleMessages(m.activeChatID, msgs, w, availH, histRect.Min, styles)
+			placements = histPlacements
 			padTop := max(0, availH-len(histLines))
 			for r := 0; r < padTop; r++ {
 				lines = append(lines, "")
@@ -317,7 +454,28 @@ func (m *AppModel) renderConversationPane(rect image.Rectangle, styles renderSty
 		lines = append(lines, m.renderComposerLines(w, compH, styles)...)
 	}
 
-	return framePane(title, rightBadge, focused, rect.Dx(), rect.Dy(), lines, styles)
+	var statusParts []string
+	if m.activeChatID != "" {
+		msgs := m.messages[m.activeChatID]
+		if m.historyLoading[m.activeChatID] {
+			if len(msgs) > 0 {
+				statusParts = append(statusParts, "Loading older…")
+			} else {
+				statusParts = append(statusParts, "Loading…")
+			}
+		}
+		if len(msgs) > 0 && availH > 0 {
+			if ready, loading, total := m.visibleThumbProgress(m.activeChatID, msgs, w, availH); loading > 0 {
+				statusParts = append(statusParts, fmt.Sprintf("Photos %d/%d…", ready, total))
+			}
+		}
+		if !m.detailsOpen && rect.Dx() >= 4 {
+			statusParts = append(statusParts, "ⓘ")
+		}
+	}
+	rightBadge = strings.Join(statusParts, " ")
+
+	return framePane(title, rightBadge, focused, rect.Dx(), rect.Dy(), lines, styles), placements, histRect
 }
 
 func (m *AppModel) wrapMessageBody(chatID string, msg backend.Message, bodyW int) []string {
@@ -349,6 +507,10 @@ func (m *AppModel) wrapMessageBody(chatID string, msg backend.Message, bodyW int
 	return wrapped
 }
 
+func isVisualMedia(msg backend.Message) bool {
+	return msg.Kind == "image" || (msg.Kind == "sticker" && msg.StickerID != "")
+}
+
 func (m *AppModel) messageHeight(chatID string, msgs []backend.Message, idx int, bodyW int) int {
 	msg := msgs[idx]
 	h := 2 // reserved top + bottom border rows (telegram-tui style, no layout jump)
@@ -358,11 +520,160 @@ func (m *AppModel) messageHeight(chatID string, msgs []backend.Message, idx int,
 	if msg.ReplyToID != "" {
 		h++
 	}
-	h += len(m.wrapMessageBody(chatID, msg, bodyW))
+	if isVisualMedia(msg) {
+		h += singleThumbH
+		if msg.Text != "" && msg.Text != "[Photo]" && msg.Text != "[Sticker]" {
+			h += len(m.wrapMessageBody(chatID, msg, bodyW))
+		}
+	} else {
+		h += len(m.wrapMessageBody(chatID, msg, bodyW))
+	}
 	if len(msg.Reactions) > 0 {
 		h++
 	}
 	return h
+}
+
+type msgBlock struct {
+	start int // inclusive index in msgs
+	end   int // exclusive index in msgs
+}
+
+const imageGroupWindow = 60 * time.Second
+
+func canGroupImages(a, b backend.Message) bool {
+	if a.Kind != "image" || b.Kind != "image" {
+		return false
+	}
+	if a.SenderMID != b.SenderMID {
+		return false
+	}
+	if a.ReplyToID != "" || b.ReplyToID != "" {
+		return false
+	}
+	diff := b.SentAt.Sub(a.SentAt)
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= imageGroupWindow
+}
+
+func groupMessageBlocks(msgs []backend.Message) []msgBlock {
+	if len(msgs) == 0 {
+		return nil
+	}
+	blocks := make([]msgBlock, 0, len(msgs))
+	i := 0
+	for i < len(msgs) {
+		j := i + 1
+		for j < len(msgs) && canGroupImages(msgs[j-1], msgs[j]) {
+			j++
+		}
+		blocks = append(blocks, msgBlock{start: i, end: j})
+		i = j
+	}
+	return blocks
+}
+
+func (m *AppModel) blockHeight(chatID string, msgs []backend.Message, blk msgBlock, bodyW int) int {
+	if blk.end-blk.start == 1 {
+		return m.messageHeight(chatID, msgs, blk.start, bodyW)
+	}
+	h := 0
+	first := msgs[blk.start]
+	if blk.start == 0 || msgs[blk.start-1].SenderMID != first.SenderMID {
+		h++
+	}
+	perRow := max(1, bodyW/albumCellOuterW)
+	n := blk.end - blk.start
+	numRows := (n + perRow - 1) / perRow
+	h += numRows * (albumCellThumbH + 2)
+	return h
+}
+
+func (m *AppModel) visibleImageIndices(chatID string, msgs []backend.Message, w, h int) []int {
+	if h <= 0 || w <= 0 || len(msgs) == 0 {
+		return nil
+	}
+	bodyW := max(1, w-4)
+	if w < 4 {
+		bodyW = w
+	}
+	blocks := groupMessageBlocks(msgs)
+	targetEnd := m.msgScroll + h
+	acc := 0
+	var indices []int
+	for bi := len(blocks) - 1; bi >= 0; bi-- {
+		blk := blocks[bi]
+		bh := m.blockHeight(chatID, msgs, blk, bodyW)
+		msgBottom := acc
+		msgTop := acc + bh
+		acc = msgTop
+		if msgTop <= m.msgScroll {
+			continue
+		}
+		if msgBottom >= targetEnd {
+			break
+		}
+		if blk.end-blk.start == 1 {
+			if isVisualMedia(msgs[blk.start]) {
+				indices = append(indices, blk.start)
+			}
+		} else {
+			perRow := max(1, bodyW/albumCellOuterW)
+			n := blk.end - blk.start
+			numRows := (n + perRow - 1) / perRow
+			rowH := albumCellThumbH + 2
+			for r := numRows - 1; r >= 0; r-- {
+				rowBottom := msgBottom + (numRows-1-r)*rowH
+				rowTop := rowBottom + rowH
+				if rowTop <= m.msgScroll {
+					continue
+				}
+				if rowBottom >= targetEnd {
+					break
+				}
+				rowStart := blk.start + r*perRow
+				rowEnd := min(blk.end, rowStart+perRow)
+				for idx := rowStart; idx < rowEnd; idx++ {
+					if msgs[idx].Kind == "image" {
+						indices = append(indices, idx)
+					}
+				}
+			}
+		}
+		if msgTop >= targetEnd {
+			break
+		}
+	}
+	return indices
+}
+
+func (m *AppModel) visibleThumbProgress(chatID string, msgs []backend.Message, w, h int) (ready, loading, total int) {
+	indices := m.visibleImageIndices(chatID, msgs, w, h)
+	total = len(indices)
+	for _, idx := range indices {
+		e := m.getThumbEntry(chatID, msgs[idx].ID)
+		if e == nil || e.status == thumbMissing || e.status == thumbLoading {
+			loading++
+		} else if e.status == thumbReady {
+			ready++
+		}
+	}
+	return ready, loading, total
+}
+
+func formatSenderHeader(msg backend.Message, styles renderStyles) string {
+	senderName := msg.SenderName
+	if senderName == "" {
+		senderName = msg.SenderMID
+	}
+	ts := msg.SentAt.Local().Format("15:04")
+	lock := ""
+	if msg.Encrypted {
+		lock = " 🔒"
+	}
+	return styles.senderStyle(msg.SenderAccentID).Render(senderName) + styles.Muted.Render(" "+ts+lock)
 }
 
 func (m *AppModel) renderSingleMessage(
@@ -372,12 +683,17 @@ func (m *AppModel) renderSingleMessage(
 	w, bodyW int,
 	selected bool,
 	styles renderStyles,
-) []string {
+) ([]string, []inlinePlacement) {
 	msg := msgs[idx]
-	bodyLines := m.wrapMessageBody(chatID, msg, bodyW)
 	innerW := max(1, w-2)
 
-	out := make([]string, 0, 4+len(bodyLines))
+	var bodyLines []string
+	if !isVisualMedia(msg) || (msg.Text != "" && msg.Text != "[Photo]" && msg.Text != "[Sticker]") {
+		bodyLines = m.wrapMessageBody(chatID, msg, bodyW)
+	}
+
+	out := make([]string, 0, 4+len(bodyLines)+singleThumbH)
+	var placements []inlinePlacement
 
 	var lBar, rBar string
 	if selected && w >= 4 {
@@ -400,21 +716,62 @@ func (m *AppModel) renderSingleMessage(
 	}
 
 	if idx == 0 || msgs[idx-1].SenderMID != msg.SenderMID {
-		senderName := msg.SenderName
-		if senderName == "" {
-			senderName = msg.SenderMID
-		}
-		ts := msg.SentAt.Local().Format("15:04")
-		lock := ""
-		if msg.Encrypted {
-			lock = " 🔒"
-		}
-		header := styles.senderStyle(msg.SenderAccentID).Render(senderName) + styles.Muted.Render(" "+ts+lock)
-		out = append(out, wrapRow(header))
+		out = append(out, wrapRow(formatSenderHeader(msg, styles)))
 	}
 
 	if msg.ReplyToID != "" {
 		out = append(out, wrapRow(styles.Muted.Render("↳ Reply to #"+msg.ReplyToID)))
+	}
+
+	if isVisualMedia(msg) {
+		entry := m.getThumbEntry(chatID, msg.ID)
+		thumbTopY := len(out)
+		thumbX := 2
+		if w < 4 {
+			thumbX = 0
+		}
+		mediaLabel := "[Photo]"
+		if msg.Kind == "sticker" {
+			mediaLabel = "[Sticker]"
+		}
+		switch {
+		case entry != nil && entry.status == thumbReady && entry.single.Protocol != ProtoHalfblocks && entry.single.Width > 0 && entry.single.Height > 0:
+			placements = append(placements, inlinePlacement{
+				Protocol: entry.single.Protocol,
+				ImageID:  entry.single.ImageID,
+				X:        thumbX,
+				Y:        thumbTopY,
+				Width:    entry.single.Width,
+				Height:   entry.single.Height,
+				Text:     entry.single.Transmit,
+			})
+			for r := 0; r < singleThumbH; r++ {
+				out = append(out, wrapRow(""))
+			}
+		case entry != nil && entry.status == thumbReady && entry.single.Protocol == ProtoHalfblocks && len(entry.single.Rows) > 0:
+			for r := 0; r < singleThumbH; r++ {
+				rowStr := ""
+				if r < len(entry.single.Rows) {
+					rowStr = entry.single.Rows[r]
+				}
+				out = append(out, wrapRow(rowStr))
+			}
+		case entry != nil && entry.status == thumbLoading:
+			out = append(out, wrapRow(styles.Muted.Render(mediaLabel+" Loading…")))
+			for r := 1; r < singleThumbH; r++ {
+				out = append(out, wrapRow(""))
+			}
+		case entry != nil && entry.status == thumbFailed:
+			out = append(out, wrapRow(styles.Error.Render(mediaLabel+" (failed)")))
+			for r := 1; r < singleThumbH; r++ {
+				out = append(out, wrapRow(""))
+			}
+		default:
+			out = append(out, wrapRow(styles.Muted.Render(mediaLabel)))
+			for r := 1; r < singleThumbH; r++ {
+				out = append(out, wrapRow(""))
+			}
+		}
 	}
 
 	textStyle := styles.Base
@@ -445,14 +802,119 @@ func (m *AppModel) renderSingleMessage(
 	} else {
 		out = append(out, "")
 	}
-	return out
+	return out, placements
+}
+
+func (m *AppModel) renderMultiImageBlock(
+	chatID string,
+	msgs []backend.Message,
+	blk msgBlock,
+	w, bodyW int,
+	styles renderStyles,
+) ([]string, []inlinePlacement) {
+	first := msgs[blk.start]
+	perRow := max(1, bodyW/albumCellOuterW)
+	n := blk.end - blk.start
+	numRows := (n + perRow - 1) / perRow
+
+	out := make([]string, 0, 1+numRows*(albumCellThumbH+2))
+	var placements []inlinePlacement
+
+	leftPad := ""
+	leftOffset := 0
+	if w >= 4 {
+		leftPad = "  "
+		leftOffset = 2
+	}
+
+	if blk.start == 0 || msgs[blk.start-1].SenderMID != first.SenderMID {
+		out = append(out, leftPad+fitLine(formatSenderHeader(first, styles), bodyW))
+	}
+
+	topRule := strings.Repeat("─", albumCellThumbW)
+	blankCell := strings.Repeat(" ", albumCellOuterW)
+
+	for r := 0; r < numRows; r++ {
+		rowStart := blk.start + r*perRow
+		rowEnd := min(blk.end, rowStart+perRow)
+		rowBaseY := len(out)
+
+		var topLine, botLine strings.Builder
+		topLine.WriteString(leftPad)
+		botLine.WriteString(leftPad)
+		for idx := rowStart; idx < rowEnd; idx++ {
+			if idx == m.msgFocusIdx {
+				topLine.WriteString(styles.FocusedBorder.Render("╭" + topRule + "╮"))
+				botLine.WriteString(styles.FocusedBorder.Render("╰" + topRule + "╯"))
+			} else {
+				topLine.WriteString(blankCell)
+				botLine.WriteString(blankCell)
+			}
+		}
+		out = append(out, fitLine(topLine.String(), w))
+
+		for cellRow := 0; cellRow < albumCellThumbH; cellRow++ {
+			var mid strings.Builder
+			mid.WriteString(leftPad)
+			for idx := rowStart; idx < rowEnd; idx++ {
+				msg := msgs[idx]
+				sel := idx == m.msgFocusIdx
+				lBar, rBar := " ", " "
+				if sel {
+					lBar = styles.FocusedBorder.Render("│")
+					rBar = styles.FocusedBorder.Render("│")
+				}
+				entry := m.getThumbEntry(chatID, msg.ID)
+				cellContent := ""
+				switch {
+				case entry != nil && entry.status == thumbReady && entry.album.Protocol != ProtoHalfblocks && entry.album.Width > 0 && entry.album.Height > 0:
+					if cellRow == 0 {
+						cellX := leftOffset + (idx-rowStart)*albumCellOuterW + 1
+						placements = append(placements, inlinePlacement{
+							Protocol: entry.album.Protocol,
+							ImageID:  entry.album.ImageID,
+							X:        cellX,
+							Y:        rowBaseY + 1,
+							Width:    entry.album.Width,
+							Height:   entry.album.Height,
+							Text:     entry.album.Transmit,
+						})
+					}
+				case entry != nil && entry.status == thumbReady && entry.album.Protocol == ProtoHalfblocks && len(entry.album.Rows) > 0:
+					if cellRow < len(entry.album.Rows) {
+						cellContent = entry.album.Rows[cellRow]
+					}
+				case entry != nil && entry.status == thumbLoading:
+					if cellRow == 0 {
+						cellContent = styles.Muted.Render("[Photo] Loading…")
+					}
+				case entry != nil && entry.status == thumbFailed:
+					if cellRow == 0 {
+						cellContent = styles.Error.Render("[Photo] (failed)")
+					}
+				default:
+					if cellRow == 0 {
+						cellContent = styles.Muted.Render("[Photo]")
+					}
+				}
+				mid.WriteString(lBar)
+				mid.WriteString(fitLine(cellContent, albumCellThumbW))
+				mid.WriteString(rBar)
+			}
+			out = append(out, fitLine(mid.String(), w))
+		}
+
+		out = append(out, fitLine(botLine.String(), w))
+	}
+
+	return out, placements
 }
 
 // renderVisibleMessages renders only the messages overlapping the visible viewport,
 // walking backwards from the newest message and stopping once the viewport is filled.
-func (m *AppModel) renderVisibleMessages(chatID string, msgs []backend.Message, w, h int, styles renderStyles) []string {
+func (m *AppModel) renderVisibleMessages(chatID string, msgs []backend.Message, w, h int, histOrigin image.Point, styles renderStyles) ([]string, []inlinePlacement) {
 	if h <= 0 || w <= 0 || len(msgs) == 0 {
-		return nil
+		return nil, nil
 	}
 	bodyW := max(1, w-4)
 	if w < 4 {
@@ -460,14 +922,34 @@ func (m *AppModel) renderVisibleMessages(chatID string, msgs []backend.Message, 
 	}
 
 	m.msgHistHeight = h
+	blocks := groupMessageBlocks(msgs)
 
-	// Ensure focused message is visible if requested.
+	// Ensure focused message (or focused row inside a multi-image album) is visible.
 	if m.ensureFocusVisible && m.msgFocusIdx >= 0 && m.msgFocusIdx < len(msgs) {
 		below := 0
-		for i := len(msgs) - 1; i > m.msgFocusIdx; i-- {
-			below += m.messageHeight(chatID, msgs, i, bodyW)
+		focusH := 0
+		for bi := len(blocks) - 1; bi >= 0; bi-- {
+			blk := blocks[bi]
+			bh := m.blockHeight(chatID, msgs, blk, bodyW)
+			if m.msgFocusIdx >= blk.start && m.msgFocusIdx < blk.end {
+				if blk.end-blk.start == 1 {
+					focusH = bh
+				} else {
+					perRow := max(1, bodyW/albumCellOuterW)
+					n := blk.end - blk.start
+					numRows := (n + perRow - 1) / perRow
+					rowH := albumCellThumbH + 2
+					r := (m.msgFocusIdx - blk.start) / perRow
+					below += (numRows - 1 - r) * rowH
+					focusH = rowH
+					if r == 0 && (blk.start == 0 || msgs[blk.start-1].SenderMID != msgs[blk.start].SenderMID) {
+						focusH++
+					}
+				}
+				break
+			}
+			below += bh
 		}
-		focusH := m.messageHeight(chatID, msgs, m.msgFocusIdx, bodyW)
 		if below < m.msgScroll {
 			m.msgScroll = below
 		} else if below+focusH > m.msgScroll+h {
@@ -476,17 +958,23 @@ func (m *AppModel) renderVisibleMessages(chatID string, msgs []backend.Message, 
 		m.ensureFocusVisible = false
 	}
 
-	// Walk backwards from newest message, collecting only messages that overlap [msgScroll, msgScroll+h).
+	type renderedChunk struct {
+		lines      []string
+		placements []inlinePlacement
+	}
+
+	// Walk backwards from newest block, collecting only blocks that overlap [msgScroll, msgScroll+h).
 	targetEnd := m.msgScroll + h
 	acc := 0
-	var chunks [][]string
+	var chunks []renderedChunk
 	oldestIdx := len(msgs) - 1
-	for i := len(msgs) - 1; i >= 0; i-- {
-		mh := m.messageHeight(chatID, msgs, i, bodyW)
+	for bi := len(blocks) - 1; bi >= 0; bi-- {
+		blk := blocks[bi]
+		mh := m.blockHeight(chatID, msgs, blk, bodyW)
 		msgBottom := acc
 		msgTop := acc + mh
 		acc = msgTop
-		oldestIdx = i
+		oldestIdx = blk.start
 
 		if msgTop <= m.msgScroll {
 			continue
@@ -494,35 +982,41 @@ func (m *AppModel) renderVisibleMessages(chatID string, msgs []backend.Message, 
 		if msgBottom >= targetEnd {
 			break
 		}
-		rendered := m.renderSingleMessage(chatID, msgs, i, w, bodyW, i == m.msgFocusIdx, styles)
-		chunks = append(chunks, rendered)
+		var lines []string
+		var pls []inlinePlacement
+		if blk.end-blk.start == 1 {
+			lines, pls = m.renderSingleMessage(chatID, msgs, blk.start, w, bodyW, blk.start == m.msgFocusIdx, styles)
+		} else {
+			lines, pls = m.renderMultiImageBlock(chatID, msgs, blk, w, bodyW, styles)
+		}
+		chunks = append(chunks, renderedChunk{lines: lines, placements: pls})
 		if msgTop >= targetEnd {
 			break
 		}
 	}
 	m.oldestVisibleMsgIdx = oldestIdx
 
-	// Optional top banner when the oldest loaded message is in view.
+	// Optional top banner when loading older messages or when the oldest loaded message is in view.
 	var banner string
-	if oldestIdx == 0 && acc < targetEnd {
-		if m.historyLoading[chatID] {
-			banner = renderLine(styles.Muted, "Loading older messages...", w)
-		} else if !m.historyExhausted[chatID] && m.historyCursor[chatID] != "" {
-			banner = renderLine(styles.Muted, "↑ Scroll up to load older messages", w)
-		}
+	if m.historyLoading[chatID] {
+		banner = renderLine(styles.Muted, "⟳ Loading older messages...", w)
+	} else if oldestIdx == 0 && acc < targetEnd && !m.historyExhausted[chatID] && m.historyCursor[chatID] != "" {
+		banner = renderLine(styles.Muted, "↑ Scroll up to load older messages", w)
 	}
 
 	// Flatten chunks in chronological order.
 	totalCollected := 0
 	for _, c := range chunks {
-		totalCollected += len(c)
+		totalCollected += len(c.lines)
 	}
 	flat := make([]string, 0, totalCollected+1)
+	chunkStartFlat := make([]int, len(chunks))
 	if banner != "" {
 		flat = append(flat, banner)
 	}
 	for i := len(chunks) - 1; i >= 0; i-- {
-		flat = append(flat, chunks[i]...)
+		chunkStartFlat[i] = len(flat)
+		flat = append(flat, chunks[i].lines...)
 	}
 
 	// Clamp scroll if user scrolled past the top of all messages.
@@ -537,39 +1031,29 @@ func (m *AppModel) renderVisibleMessages(chatID string, msgs []backend.Message, 
 		}
 	}
 
-	// Slice exact visible window from bottom of flat.
-	// Note: acc is the distance from bottom of msgs[len-1] to top of oldest rendered chunk.
-	// Lines below our collected chunks = acc - totalCollected (when chunks stopped early? No:
-	// we only skipped messages with msgTop <= m.msgScroll, so skippedBelow = acc - totalCollected if banner=="").
 	skippedBelow := 0
 	if len(chunks) > 0 {
-		// Recompute exact lines skipped below the newest collected chunk:
-		// acc at break was the top of the oldest collected chunk, so
-		// total lines from bottom of msgs[len-1] to top of flat is acc (+1 if banner).
-		// Wait: we skipped messages with msgTop <= m.msgScroll, whose sum of heights is:
-		sumCollected := 0
-		for _, c := range chunks {
-			sumCollected += len(c)
-		}
-		if banner != "" {
-			sumCollected++
-		}
-		// Any lines above targetEnd were NOT collected (we broke), and any lines below m.msgScroll were skipped.
-		// Since we stopped at the first chunk with msgTop >= targetEnd, total from bottom to top of flat is acc (or acc+1 with banner).
-		// Wait: if we didn't break early (oldestIdx==0), acc is total. If we broke early, acc is top of oldest collected chunk.
-		// In BOTH cases, the bottom of `flat` sits at `skippedBelow = acc - sumCollected` (without banner) from the very bottom!
-		// Wait: if banner != "", oldestIdx == 0, so skippedBelow is simply acc - (sumCollected - 1).
-		noBanner := sumCollected
-		if banner != "" {
-			noBanner--
-		}
+		noBanner := totalCollected
 		skippedBelow = max(0, acc-noBanner)
 	}
 
 	localScroll := max(0, m.msgScroll-skippedBelow)
 	end := max(0, len(flat)-localScroll)
 	start := max(0, end-h)
-	return flat[start:end]
+	visible := flat[start:end]
+	padTop := max(0, h-len(visible))
+
+	var allPlacements []inlinePlacement
+	for i := len(chunks) - 1; i >= 0; i-- {
+		for _, p := range chunks[i].placements {
+			flatY := chunkStartFlat[i] + p.Y
+			p.X += histOrigin.X
+			p.Y = histOrigin.Y + padTop + (flatY - start)
+			allPlacements = append(allPlacements, p)
+		}
+	}
+
+	return visible, allPlacements
 }
 
 func (m *AppModel) renderComposerLines(w, compH int, styles renderStyles) []string {
@@ -589,15 +1073,16 @@ func (m *AppModel) renderComposerLines(w, compH int, styles renderStyles) []stri
 		return lines
 	}
 
+	stickerBtn := "[Sticker]"
 	fileBtn := "[File]"
 	sendBtn := "[Send]"
-	btnsW := displayWidth(fileBtn) + 1 + displayWidth(sendBtn)
+	btnsW := displayWidth(stickerBtn) + 1 + displayWidth(fileBtn) + 1 + displayWidth(sendBtn)
 	inputW := max(8, w-btnsW-1)
 
 	m.composer.SetWidth(inputW)
 	m.composer.SetHeight(remH)
 	compRows := strings.Split(m.composer.View(), "\n")
-	btns := styles.Muted.Render(fileBtn) + " " + styles.Accent.Render(sendBtn)
+	btns := styles.Muted.Render(stickerBtn) + " " + styles.Muted.Render(fileBtn) + " " + styles.Accent.Render(sendBtn)
 
 	for r := 0; r < remH; r++ {
 		row := ""
@@ -638,23 +1123,37 @@ func (m *AppModel) renderDetailsPane(rect image.Rectangle, styles renderStyles) 
 	avW := min(10, w)
 	avH := min(4, h)
 	avPad := strings.Repeat(" ", centeredX(w, avW))
-	initial := "?"
-	if ac.Title != "" {
-		initial = strings.ToUpper(ansi.Truncate(ac.Title, 2, ""))
-	}
-	avBox := lipgloss.NewStyle().
-		Width(avW).Height(avH).
-		Align(lipgloss.Center, lipgloss.Center).
-		Background(rgba(senderPalette[int(ac.AccentColorID)%7])).
-		Foreground(rgba(rgb{15, 18, 22})).
-		Bold(true).
-		Render(initial)
-	for _, row := range strings.Split(avBox, "\n") {
-		if len(lines) >= h {
-			break
+	if avW == 10 && avH == 4 && m.avatarCache != nil {
+		if ae := m.avatarCache[ac.ID]; ae != nil && ae.status == thumbReady && len(ae.detailsRows) == avH {
+			for _, row := range ae.detailsRows {
+				if len(lines) >= h {
+					break
+				}
+				lines = append(lines, avPad+row)
+			}
+			goto afterAvatar
 		}
-		lines = append(lines, avPad+row)
 	}
+	{
+		initial := "?"
+		if ac.Title != "" {
+			initial = strings.ToUpper(ansi.Truncate(ac.Title, 2, ""))
+		}
+		avBox := lipgloss.NewStyle().
+			Width(avW).Height(avH).
+			Align(lipgloss.Center, lipgloss.Center).
+			Background(rgba(senderPalette[int(ac.AccentColorID)%7])).
+			Foreground(rgba(rgb{15, 18, 22})).
+			Bold(true).
+			Render(initial)
+		for _, row := range strings.Split(avBox, "\n") {
+			if len(lines) >= h {
+				break
+			}
+			lines = append(lines, avPad+row)
+		}
+	}
+afterAvatar:
 	if len(lines) < h {
 		lines = append(lines, "")
 	}
@@ -676,18 +1175,35 @@ func (m *AppModel) renderDetailsPane(rect image.Rectangle, styles renderStyles) 
 		lines = append(lines, "")
 	}
 
-	if d := m.details[ac.ID]; d != nil && len(d.Members) > 0 && len(lines) < h {
-		lines = append(lines, renderLine(styles.Accent, fmt.Sprintf("Members (%d)", len(d.Members)), w))
-		for _, mem := range d.Members {
-			if len(lines) >= h {
-				break
+	if d := m.details[ac.ID]; d != nil && (len(d.Members) > 0 || len(d.Invitees) > 0) && len(lines) < h {
+		var listLines []string
+		if len(d.Members) > 0 {
+			listLines = append(listLines, renderLine(styles.Accent, fmt.Sprintf("Members (%d)", len(d.Members)), w))
+			for _, mem := range d.Members {
+				label := "  " + mem.Name
+				if mem.IsCurrent {
+					label += " (you)"
+				}
+				listLines = append(listLines, renderLine(styles.Base, label, w))
 			}
-			label := "  " + mem.Name
-			if mem.IsCurrent {
-				label += " (you)"
-			}
-			lines = append(lines, renderLine(styles.Base, label, w))
 		}
+		if len(d.Invitees) > 0 {
+			if len(listLines) > 0 {
+				listLines = append(listLines, "")
+			}
+			listLines = append(listLines, renderLine(styles.Accent, fmt.Sprintf("Invitees (%d)", len(d.Invitees)), w))
+			for _, inv := range d.Invitees {
+				listLines = append(listLines, renderLine(styles.Muted, "  "+inv.Name, w))
+			}
+		}
+		avail := max(0, h-len(lines))
+		maxScroll := max(0, len(listLines)-avail)
+		if m.detailsScroll > maxScroll {
+			m.detailsScroll = maxScroll
+		}
+		start := min(m.detailsScroll, len(listLines))
+		end := min(len(listLines), start+avail)
+		lines = append(lines, listLines[start:end]...)
 	} else if m.detailsLoading && len(lines) < h {
 		lines = append(lines, renderLine(styles.Muted, "Loading details...", w))
 	}
@@ -695,18 +1211,27 @@ func (m *AppModel) renderDetailsPane(rect image.Rectangle, styles renderStyles) 
 	return framePane("Info", rightBadge, m.focus == FocusDetails, rect.Dx(), rect.Dy(), lines, styles)
 }
 
-func (m *AppModel) renderModalLayer(styles renderStyles) *lipgloss.Layer {
+func (m *AppModel) renderModalLayer(styles renderStyles) (*lipgloss.Layer, image.Rectangle) {
 	switch m.modal {
 	case ModalAuth:
 		return m.buildAuthModal(styles)
 	case ModalMessageActions:
-		return m.buildListModal("Message Actions", []string{
+		items := []string{
 			"r  Reply",
 			"a  React",
 			"y  Copy text",
 			"v  Download attachment",
 			"D  Unsend (own message)",
-		}, styles)
+		}
+		if sel := m.selectedMessage(); sel != nil {
+			if sel.Kind == "image" {
+				items = append(items, "o  View image")
+			}
+			if sel.ReplyToID != "" {
+				items = append(items, "g  Go to referenced message")
+			}
+		}
+		return m.buildListModal("Message Actions", items, styles)
 	case ModalReactionPicker:
 		var items []string
 		for _, rt := range []int{2, 3, 4, 5, 6, 7} {
@@ -714,15 +1239,66 @@ func (m *AppModel) renderModalLayer(styles renderStyles) *lipgloss.Layer {
 		}
 		items = append(items, "x  Remove reaction")
 		return m.buildListModal("React", items, styles)
+	case ModalStickerPicker:
+		var items []string
+		for _, s := range m.availableStickers() {
+			items = append(items, s.Label)
+		}
+		return m.buildListModal("Send Sticker (s / Ctrl+S)", items, styles)
+	case ModalChatActions:
+		items := []string{
+			"o  Open chat",
+			"K  Chat info",
+			"r  Mark as read",
+		}
+		return m.buildListModal("Chat Actions", items, styles)
+	case ModalContacts:
+		contacts := m.filteredContacts()
+		var items []string
+		if !m.contactsLoaded {
+			items = []string{"Loading contacts..."}
+		} else if len(contacts) == 0 {
+			items = []string{"No matching contacts"}
+		} else {
+			for _, c := range contacts {
+				items = append(items, c.Name)
+			}
+		}
+		return m.buildSearchListModal("Contacts / New Chat", m.searchInput.View(), "↑/↓ select • Enter open chat • Esc close", items, styles)
+	case ModalInvites:
+		var items []string
+		if !m.invitesLoaded {
+			items = []string{"Loading invitations..."}
+		} else if len(m.invites) == 0 {
+			items = []string{"No pending group invitations"}
+		} else {
+			for _, inv := range m.invites {
+				items = append(items, fmt.Sprintf("%s  (%s)", inv.Title, inv.ChatID))
+			}
+		}
+		return m.buildListModal("Group Invitations (a accept • x reject)", items, styles)
+	case ModalMsgSearch:
+		matches := m.filteredMsgMatches()
+		var items []string
+		if len(matches) == 0 {
+			items = []string{"No matching messages"}
+		} else {
+			for _, mt := range matches {
+				ts := mt.Msg.SentAt.Local().Format("01/02 15:04")
+				preview := strings.ReplaceAll(mt.Msg.Text, "\n", " ")
+				items = append(items, fmt.Sprintf("[%s] %s: %s", ts, mt.Msg.SenderName, preview))
+			}
+		}
+		return m.buildSearchListModal("Search Messages", m.searchInput.View(), "↑/↓ select • Enter jump • Esc close", items, styles)
 	case ModalFileSend:
 		return m.buildInputModal("Send File (max 20 MiB)", m.fileInput.View(), "Enter to send • Esc to cancel", styles)
 	case ModalChatSearch:
 		return m.buildInputModal("Search Chats", m.searchInput.View(), "Type to filter • Enter to apply • Esc to close", styles)
 	}
-	return nil
+	return nil, image.Rectangle{}
 }
 
-func (m *AppModel) buildAuthModal(styles renderStyles) *lipgloss.Layer {
+func (m *AppModel) buildAuthModal(styles renderStyles) (*lipgloss.Layer, image.Rectangle) {
 	msgWidth := max(24, min(64, m.width-10))
 	appendAuthMessage := func(body []string) []string {
 		if m.auth.Message == "" {
@@ -790,10 +1366,86 @@ func (m *AppModel) buildAuthModal(styles renderStyles) *lipgloss.Layer {
 
 	bw := lipgloss.Width(box)
 	bh := lipgloss.Height(box)
-	return lipgloss.NewLayer(box).X(max(0, (m.width-bw)/2)).Y(max(0, (m.height-bh)/2)).Z(1)
+	x := max(0, (m.width-bw)/2)
+	y := max(0, (m.height-bh)/2)
+	return lipgloss.NewLayer(box).X(x).Y(y).Z(1), image.Rect(x, y, x+bw, y+bh)
 }
 
-func (m *AppModel) buildListModal(title string, items []string, styles renderStyles) *lipgloss.Layer {
+func (m *AppModel) buildImageViewerModal(styles renderStyles) (*lipgloss.Layer, image.Rectangle, []inlinePlacement) {
+	if m.width < 12 || m.height < 8 {
+		return nil, image.Rectangle{}, nil
+	}
+	w := min(m.width-4, max(36, m.width*85/100))
+	h := min(m.height-4, max(16, m.height*85/100))
+	x := max(0, (m.width-w)/2)
+	y := max(0, (m.height-h)/2)
+	innerW := max(1, w-2)
+	innerH := max(1, h-2)
+	imgAreaH := max(1, innerH-2)
+
+	indices := m.conversationImageIndices(m.viewerChatID)
+	pos := 0
+	msgs := m.messages[m.viewerChatID]
+	for i, idx := range indices {
+		if msgs[idx].ID == m.viewerMsgID {
+			pos = i + 1
+			break
+		}
+	}
+	title := "Image"
+	if len(indices) > 0 && pos > 0 {
+		title = fmt.Sprintf("Image [%d/%d]", pos, len(indices))
+	}
+	entry := m.getThumbEntry(m.viewerChatID, m.viewerMsgID)
+	if entry != nil && entry.srcW > 0 && entry.srcH > 0 {
+		title += fmt.Sprintf(" %dx%d", entry.srcW, entry.srcH)
+	}
+
+	lines := make([]string, innerH)
+	var placements []inlinePlacement
+	hint := "←/h prev • →/l next • v download • Esc/q close"
+	hintW := min(innerW, displayWidth(hint))
+	lines[innerH-1] = strings.Repeat(" ", centeredX(innerW, hintW)) + renderLine(styles.Muted, hint, hintW)
+
+	switch {
+	case entry != nil && entry.viewerStatus == thumbReady && entry.viewerProto == m.imageProtocol &&
+		entry.viewer.Protocol != ProtoHalfblocks && entry.viewer.Width > 0 && entry.viewer.Height > 0:
+		imgX := x + 1 + max(0, (innerW-entry.viewer.Width)/2)
+		imgY := y + 1 + max(0, (imgAreaH-entry.viewer.Height)/2)
+		placements = append(placements, inlinePlacement{
+			Protocol: entry.viewer.Protocol,
+			ImageID:  entry.viewer.ImageID,
+			X:        imgX,
+			Y:        imgY,
+			Width:    entry.viewer.Width,
+			Height:   entry.viewer.Height,
+			Text:     entry.viewer.Transmit,
+		})
+	case entry != nil && entry.viewerStatus == thumbReady && entry.viewerProto == m.imageProtocol &&
+		entry.viewer.Protocol == ProtoHalfblocks && len(entry.viewer.Rows) > 0:
+		topPad := max(0, (imgAreaH-len(entry.viewer.Rows))/2)
+		leftPad := strings.Repeat(" ", max(0, (innerW-entry.viewer.Width)/2))
+		for r, row := range entry.viewer.Rows {
+			if topPad+r < imgAreaH {
+				lines[topPad+r] = leftPad + row
+			}
+		}
+	case entry != nil && entry.viewerStatus == thumbFailed:
+		msg := "Failed to load image"
+		mw := min(innerW, displayWidth(msg))
+		lines[imgAreaH/2] = strings.Repeat(" ", centeredX(innerW, mw)) + renderLine(styles.Error, msg, mw)
+	default:
+		msg := "Loading image..."
+		mw := min(innerW, displayWidth(msg))
+		lines[imgAreaH/2] = strings.Repeat(" ", centeredX(innerW, mw)) + renderLine(styles.Muted, msg, mw)
+	}
+
+	box := framePane(title, m.imageProtocol.String(), true, w, h, lines, styles)
+	rect := image.Rect(x, y, x+w, y+h)
+	return lipgloss.NewLayer(box).X(x).Y(y).Z(1), rect, placements
+}
+
+func (m *AppModel) buildListModal(title string, items []string, styles renderStyles) (*lipgloss.Layer, image.Rectangle) {
 	maxW := displayWidth(title) + 4
 	for _, it := range items {
 		maxW = max(maxW, displayWidth(it)+4)
@@ -801,23 +1453,60 @@ func (m *AppModel) buildListModal(title string, items []string, styles renderSty
 	w := min(m.width-4, max(32, maxW))
 	h := min(m.height-4, len(items)+4)
 	innerW := max(1, w-2)
+	capRows := max(1, h-2)
 
-	lines := make([]string, 0, len(items))
-	for i, it := range items {
-		if i >= max(1, h-2) {
-			break
-		}
+	start := 0
+	if m.modalIdx >= capRows {
+		start = m.modalIdx - capRows + 1
+	}
+	lines := make([]string, 0, capRows)
+	for i := start; i < len(items) && len(lines) < capRows; i++ {
 		st := styles.Base
 		if i == m.modalIdx {
 			st = styles.Selected
 		}
-		lines = append(lines, renderLine(st, " "+it, innerW))
+		lines = append(lines, renderLine(st, " "+items[i], innerW))
 	}
 	box := framePane(title, "", true, w, h, lines, styles)
-	return lipgloss.NewLayer(box).X(max(0, (m.width-w)/2)).Y(max(0, (m.height-h)/2)).Z(1)
+	x := max(0, (m.width-w)/2)
+	y := max(0, (m.height-h)/2)
+	return lipgloss.NewLayer(box).X(x).Y(y).Z(1), image.Rect(x, y, x+w, y+h)
 }
 
-func (m *AppModel) buildInputModal(title, inputView, hint string, styles renderStyles) *lipgloss.Layer {
+func (m *AppModel) buildSearchListModal(title, inputView, hint string, items []string, styles renderStyles) (*lipgloss.Layer, image.Rectangle) {
+	w := min(m.width-4, max(48, m.width/2))
+	maxItems := min(12, max(3, len(items)))
+	h := min(m.height-4, maxItems+6)
+	innerW := max(1, w-2)
+	capRows := max(1, h-5)
+
+	lines := make([]string, 0, h-2)
+	lines = append(lines, inputView)
+	lines = append(lines, styles.Border.Render(strings.Repeat("─", innerW)))
+
+	start := 0
+	if m.modalIdx >= capRows {
+		start = m.modalIdx - capRows + 1
+	}
+	for i := start; i < len(items) && len(lines) < 2+capRows; i++ {
+		st := styles.Base
+		if i == m.modalIdx {
+			st = styles.Selected
+		}
+		lines = append(lines, renderLine(st, " "+items[i], innerW))
+	}
+	for len(lines) < 2+capRows {
+		lines = append(lines, "")
+	}
+	lines = append(lines, renderLine(styles.Muted, hint, innerW))
+
+	box := framePane(title, "", true, w, h, lines, styles)
+	x := max(0, (m.width-w)/2)
+	y := max(0, (m.height-h)/2)
+	return lipgloss.NewLayer(box).X(x).Y(y).Z(1), image.Rect(x, y, x+w, y+h)
+}
+
+func (m *AppModel) buildInputModal(title, inputView, hint string, styles renderStyles) (*lipgloss.Layer, image.Rectangle) {
 	w := min(m.width-4, 56)
 	h := 6
 	innerW := max(1, w-2)
@@ -827,10 +1516,12 @@ func (m *AppModel) buildInputModal(title, inputView, hint string, styles renderS
 		renderLine(styles.Muted, hint, innerW),
 	}
 	box := framePane(title, "", true, w, h, lines, styles)
-	return lipgloss.NewLayer(box).X(max(0, (m.width-w)/2)).Y(max(0, (m.height-h)/2)).Z(1)
+	x := max(0, (m.width-w)/2)
+	y := max(0, (m.height-h)/2)
+	return lipgloss.NewLayer(box).X(x).Y(y).Z(1), image.Rect(x, y, x+w, y+h)
 }
 
-func (m *AppModel) renderToastLayer(styles renderStyles) *lipgloss.Layer {
+func (m *AppModel) renderToastLayer(styles renderStyles) (*lipgloss.Layer, image.Rectangle) {
 	st := styles.Accent
 	if m.toastIsErr {
 		st = styles.Error
@@ -842,5 +1533,7 @@ func (m *AppModel) renderToastLayer(styles renderStyles) *lipgloss.Layer {
 		Padding(0, 1).
 		Render(st.Render(ansi.Truncate(m.toast, max(10, m.width-8), "…")))
 	bw := lipgloss.Width(box)
-	return lipgloss.NewLayer(box).X(max(0, m.width-bw-2)).Y(1).Z(2)
+	bh := lipgloss.Height(box)
+	x := max(0, m.width-bw-2)
+	return lipgloss.NewLayer(box).X(x).Y(1).Z(2), image.Rect(x, 1, x+bw, 1+bh)
 }
