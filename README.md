@@ -6,6 +6,8 @@
 
 Terminal UI client for a personal LINE account, built in pure Go.
 
+![line-tui screenshot](assets/line-tui-screenshot.png)
+
 ## Features
 
 - **LEGY transport**: Signs in as a secondary Android device over LINE's LEGY protocol (your phone stays signed in).
