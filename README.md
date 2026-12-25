@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/line-tui-logo.svg" alt="line-tui logo" width="160">
+</p>
+
 # LINE CLI: command-line client for personal LINE accounts
 
 English | [繁體中文（台灣）](README.zh-TW.md) | [日本語](README.ja.md) | [ภาษาไทย](README.th.md)
