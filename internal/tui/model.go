@@ -244,11 +244,11 @@ type AppModel struct {
 	modal                 ModalKind
 	modalIdx              int
 	stickerPickerFirstRow int
-	fileInput          textinput.Model
-	searchInput        textinput.Model
-	userProfile        *backend.UserProfile
-	userProfileLoading bool
-	userProfileAvatar  []string
+	fileInput             textinput.Model
+	searchInput           textinput.Model
+	userProfile           *backend.UserProfile
+	userProfileLoading    bool
+	userProfileAvatar     []string
 
 	// Toast
 	toast      string
