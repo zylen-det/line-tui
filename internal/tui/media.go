@@ -263,6 +263,17 @@ func decodeAndRenderThumbnails(data []byte, proto ImageProtocol, quality ImageQu
 // decodeAndRenderViewerImage decodes raw image bytes for the large centered
 // image viewer at the given max cell bounds.
 func decodeAndRenderViewerImage(data []byte, proto ImageProtocol, quality ImageQuality, maxW, maxH int, imageID uint32) (thumbBlock, int, int, error) {
+	return decodeAndRenderBlock(data, proto, quality.viewerMaxDim(), maxW, maxH, imageID)
+}
+
+// decodeAndRenderStickerTile decodes raw sticker image bytes for a sticker
+// picker grid tile at the given max cell bounds.
+func decodeAndRenderStickerTile(data []byte, proto ImageProtocol, quality ImageQuality, maxW, maxH int, imageID uint32) (thumbBlock, error) {
+	block, _, _, err := decodeAndRenderBlock(data, proto, quality.thumbMaxDim(), maxW, maxH, imageID)
+	return block, err
+}
+
+func decodeAndRenderBlock(data []byte, proto ImageProtocol, maxDim, maxW, maxH int, imageID uint32) (thumbBlock, int, int, error) {
 	if len(data) == 0 {
 		return thumbBlock{}, 0, 0, errors.New("empty image data")
 	}
@@ -276,7 +287,7 @@ func decodeAndRenderViewerImage(data []byte, proto ImageProtocol, quality ImageQ
 		return thumbBlock{}, 0, 0, errors.New("empty image bounds")
 	}
 	if proto == ProtoKitty || proto == ProtoIterm2 {
-		scaled := downsampleForProtocol(src, quality.viewerMaxDim())
+		scaled := downsampleForProtocol(src, maxDim)
 		var pngBuf bytes.Buffer
 		if err := png.Encode(&pngBuf, scaled); err != nil {
 			return thumbBlock{}, 0, 0, err
@@ -329,6 +340,21 @@ func fitThumbCells(srcW, srcH, maxW, maxH int) (int, int) {
 	return w, h
 }
 
+// compositeOverPanel composites an alpha-premultiplied RGBA pixel over panelColor (#1e1f29).
+func compositeOverPanel(c color.RGBA) color.RGBA {
+	if c.A == 255 {
+		return c
+	}
+	const bgR, bgG, bgB = 0x1e, 0x1f, 0x29
+	inv := uint16(255 - c.A)
+	return color.RGBA{
+		R: uint8(min(255, uint16(c.R)+(bgR*inv)/255)),
+		G: uint8(min(255, uint16(c.G)+(bgG*inv)/255)),
+		B: uint8(min(255, uint16(c.B)+(bgB*inv)/255)),
+		A: 255,
+	}
+}
+
 func renderHalfBlockExact(src image.Image, w, h int) []string {
 	if w <= 0 || h <= 0 {
 		return nil
@@ -342,8 +368,8 @@ func renderHalfBlockExact(src image.Image, w, h int) []string {
 		yTop := row * 2
 		yBot := yTop + 1
 		for col := 0; col < w; col++ {
-			top := px.RGBAAt(col, yTop)
-			bot := px.RGBAAt(col, yBot)
+			top := compositeOverPanel(px.RGBAAt(col, yTop))
+			bot := compositeOverPanel(px.RGBAAt(col, yBot))
 			fmt.Fprintf(&line, "\x1b[38;2;%d;%d;%d;48;2;%d;%d;%dm▀",
 				top.R, top.G, top.B, bot.R, bot.G, bot.B)
 		}
@@ -456,7 +482,7 @@ func buildKittyTransmit(imageID uint32, srcW, srcH, cellsW, cellsH int, b64Paylo
 		}
 		b.WriteString("\x1b_G")
 		if offset == 0 {
-			fmt.Fprintf(&b, "a=T,f=100,i=%d,s=%d,v=%d,c=%d,r=%d,q=2,m=%d",
+			fmt.Fprintf(&b, "a=T,f=100,i=%d,p=1,s=%d,v=%d,c=%d,r=%d,q=2,m=%d",
 				imageID, srcW, srcH, cellsW, cellsH, more)
 		} else {
 			fmt.Fprintf(&b, "m=%d", more)

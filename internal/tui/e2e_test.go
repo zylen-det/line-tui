@@ -1485,3 +1485,190 @@ func TestE2E_LocalHistoryPersistenceAcrossRestarts(t *testing.T) {
 		t.Fatalf("expected all 105 messages restored from local history store, got %d", got)
 	}
 }
+
+type stickerStubService struct {
+	backend.Service
+	pngData []byte
+}
+
+func (s *stickerStubService) DownloadSticker(context.Context, string, string) ([]byte, error) {
+	return s.pngData, nil
+}
+
+func syntheticTransparentStickerPNG(w, h int) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if x >= w/4 && x < 3*w/4 && y >= h/4 && y < 3*h/4 {
+				img.Set(x, y, color.RGBA{R: 220, G: 140, B: 40, A: 255})
+			} else {
+				img.Set(x, y, color.RGBA{R: 0, G: 0, B: 0, A: 0})
+			}
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func TestE2E_StickerInlineAndPickerPreview(t *testing.T) {
+	store := &memStore{
+		state: &session.State{
+			Version:     1,
+			AccessToken: "saved-token",
+			MID:         "u_me",
+			NoE2EE:      true,
+			Transport:   line.TransportLEGY,
+		},
+	}
+	api := newFakeLineAPI()
+	now := time.Now().UnixMilli()
+	tsChat := json.Number(fmt.Sprintf("%d", now-10000))
+	tsMsg := json.Number(fmt.Sprintf("%d", now-5000))
+	api.boxes = []line.MessageBox{
+		{
+			ID: "c_stk",
+			LastMessages: []line.Message{
+				{ID: "stk-1", From: "u_bob", To: "c_stk", ToType: 2, ContentType: 7, CreatedTime: tsMsg},
+			},
+		},
+	}
+	api.chats["c_stk"] = line.Chat{
+		ChatMid:     "c_stk",
+		ChatName:    "Sticker Chat",
+		Type:        2,
+		CreatedTime: tsChat,
+	}
+	api.contacts["u_bob"] = line.ContactWrapper{Contact: line.Contact{Mid: "u_bob", DisplayName: "Bob"}}
+	api.history["c_stk"] = []*line.Message{
+		{
+			ID:            "stk-1",
+			From:          "u_bob",
+			To:            "c_stk",
+			ToType:        2,
+			ContentType:   7,
+			CreatedTime:   tsMsg,
+			DeliveredTime: tsMsg,
+			ContentMetadata: map[string]string{
+				"STKPKGID": "11537",
+				"STKID":    "52002734",
+			},
+		},
+	}
+
+	svc := &stickerStubService{
+		Service: newRealTestStack(store, api),
+		pngData: syntheticTransparentStickerPNG(64, 64),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tm := teatest.NewTestModel(t, NewAppModel(ctx, svc), teatest.WithInitialTermSize(120, 30))
+	waitForText(t, tm, "Sticker Chat")
+
+	// Open chat -> inline sticker preview renders half-blocks.
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	var lastScreen string
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		lastScreen += string(bts)
+		return strings.Contains(lastScreen, "▀")
+	}, teatest.WithDuration(5*time.Second))
+	if strings.Contains(lastScreen, "38;2;0;0;0;48;2;0;0;0m") {
+		t.Fatalf("expected transparent sticker background to composite over panel, not pure black")
+	}
+
+	// Focus conversation and open sticker picker with 's'.
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab}))
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: 's', Text: "s"}))
+	waitForText(t, tm, "Stickers (s / Ctrl+S)", "Brown & Cony — OK!")
+
+	// Navigate right (index 1) and down (index 1 + columns) in the grid.
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyRight}))
+	waitForText(t, tm, "Thank you")
+	_, _, cols, _ := stickerGridGeometry(120, 30)
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyDown}))
+	expectedLabel := strings.TrimPrefix(defaultStickers[1+cols].Label, "Brown & Cony — ")
+	waitForText(t, tm, expectedLabel)
+
+	// Send selected sticker with Enter -> modal closes and sticker send succeeds.
+	tm.Send(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return !strings.Contains(string(bts), "Stickers (s / Ctrl+S)")
+	}, teatest.WithDuration(5*time.Second))
+	quitAndDrain(t, tm)
+
+	fm := tm.FinalModel(t).(*AppModel)
+	if len(fm.stickerThumbCache) == 0 {
+		t.Fatalf("expected sticker picker thumbnails to be cached")
+	}
+	if api.sendCalls != 1 {
+		t.Fatalf("expected 1 sticker send call, got %d", api.sendCalls)
+	}
+
+	// Verify Kitty protocol sticker picker staging & cleanup.
+	km := NewAppModel(context.Background(), svc)
+	km.imageProtocol = ProtoKitty
+	km.width = 100
+	km.height = 28
+	km.activeChatID = "c_stk"
+	km.modal = ModalStickerPicker
+	tile, err := decodeAndRenderStickerTile(svc.pngData, ProtoKitty, QualityBalanced, stickerTileWidth-2, stickerTileHeight-1, 42)
+	if err != nil {
+		t.Fatalf("decodeAndRenderStickerTile kitty failed: %v", err)
+	}
+	km.stickerThumbCache = map[string]*stickerThumbEntry{
+		stickerCacheKey(defaultStickers[0].PackageID, defaultStickers[0].StickerID): {
+			status: thumbReady,
+			proto:  ProtoKitty,
+			block:  tile,
+		},
+	}
+	_ = km.View().Content
+	if !strings.Contains(km.pendingGfxSeq, "\x1b_Ga=T,f=100,i=42,") {
+		t.Fatalf("expected Kitty sticker picker placement in pendingGfxSeq")
+	}
+	km.modal = ModalNone
+	_ = km.View().Content
+	if !strings.Contains(km.pendingGfxSeq, "\x1b_Ga=d,d=i,i=42") {
+		t.Fatalf("expected Kitty sticker picker image deletion on modal close, got %q", km.pendingGfxSeq)
+	}
+
+	// Verify GraphicsOutput emits Kitty transmit after frame write, re-places with a=p, and deletes on Clear.
+	var outBuf bytes.Buffer
+	gfxOut := NewGraphicsOutput(&outBuf)
+	km.SetGraphicsOutput(gfxOut)
+	km.modal = ModalStickerPicker
+	_ = km.View().Content
+	if _, err := gfxOut.Write([]byte("frame1")); err != nil {
+		t.Fatalf("gfxOut.Write frame1 failed: %v", err)
+	}
+	firstOut := outBuf.String()
+	if !strings.HasPrefix(firstOut, "frame1") || !strings.Contains(firstOut, "\x1b_Ga=T,f=100,i=42,") {
+		t.Fatalf("expected frame1 followed by Kitty transmit, got %q", firstOut)
+	}
+	outBuf.Reset()
+	if _, err := gfxOut.Write([]byte("frame2")); err != nil {
+		t.Fatalf("gfxOut.Write frame2 failed: %v", err)
+	}
+	secondOut := outBuf.String()
+	if !strings.Contains(secondOut, "\x1b_Ga=p,i=42,p=1,") || strings.Contains(secondOut, "a=T") {
+		t.Fatalf("expected frame2 to re-place with a=p,p=1 without re-transmitting, got %q", secondOut)
+	}
+	// Simulate scrolling: moving placement Y must delete old placement p=1 before placing at new Y.
+	outBuf.Reset()
+	movedPl := km.lastPlacements[0]
+	movedPl.Y += 2
+	gfxOut.SetDesired([]inlinePlacement{movedPl})
+	if _, err := gfxOut.Write([]byte("frame3")); err != nil {
+		t.Fatalf("gfxOut.Write frame3 failed: %v", err)
+	}
+	thirdOut := outBuf.String()
+	if !strings.Contains(thirdOut, "\x1b_Ga=d,d=p,i=42,p=1") || !strings.Contains(thirdOut, "\x1b_Ga=p,i=42,p=1,") {
+		t.Fatalf("expected frame3 to delete old placement p=1 before re-placing, got %q", thirdOut)
+	}
+	outBuf.Reset()
+	gfxOut.Clear()
+	if !strings.Contains(outBuf.String(), "\x1b_Ga=d,d=i,i=42") {
+		t.Fatalf("expected Clear to delete image 42, got %q", outBuf.String())
+	}
+}

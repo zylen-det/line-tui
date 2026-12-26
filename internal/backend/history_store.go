@@ -266,7 +266,8 @@ func sortMessagesChrono(msgs []Message) {
 func messagesEqual(a, b Message) bool {
 	if a.ID != b.ID || a.SenderName != b.SenderName || a.Text != b.Text ||
 		a.Status != b.Status || a.Error != b.Error || a.Kind != b.Kind ||
-		len(a.Reactions) != len(b.Reactions) {
+		a.StickerPackageID != b.StickerPackageID || a.StickerID != b.StickerID ||
+		a.ReplyToID != b.ReplyToID || len(a.Reactions) != len(b.Reactions) {
 		return false
 	}
 	for i := range a.Reactions {

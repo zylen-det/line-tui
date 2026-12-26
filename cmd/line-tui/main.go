@@ -74,8 +74,11 @@ func run() int {
 		svc.SetHistoryStore(backend.NewHistoryStore(histDir))
 	}
 
+	gfxOut := tui.NewGraphicsOutput(os.Stdout)
+	defer gfxOut.Clear()
 	model := tui.NewAppModel(ctx, svc)
-	p := tea.NewProgram(model, tea.WithContext(ctx))
+	model.SetGraphicsOutput(gfxOut)
+	p := tea.NewProgram(model, tea.WithContext(ctx), tea.WithOutput(gfxOut))
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "line-tui: %v\n", err)
 		return 1

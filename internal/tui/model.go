@@ -109,6 +109,12 @@ type (
 		srcH   int
 		err    error
 	}
+	stickerThumbLoadedMsg struct {
+		key   string
+		proto ImageProtocol
+		block thumbBlock
+		err   error
+	}
 	viewerLoadedMsg struct {
 		chatID string
 		msgID  string
@@ -203,6 +209,7 @@ type AppModel struct {
 	// Inline image thumbnail cache, graphics protocol, & viewer state
 	thumbCache         map[string]*thumbEntry
 	thumbLRU           *list.List
+	stickerThumbCache  map[string]*stickerThumbEntry
 	avatarCache        map[string]*avatarEntry
 	thumbFetchSem      chan struct{}
 	thumbDecodeSem     chan struct{}
@@ -214,6 +221,7 @@ type AppModel struct {
 	pendingGfxSeq      string
 	lastGfxSeq         string
 	lastRenderedScroll int
+	gfxOut             *GraphicsOutput
 	viewerChatID       string
 	viewerMsgID        string
 
@@ -233,8 +241,9 @@ type AppModel struct {
 	invitesLoaded  bool
 
 	// Modals
-	modal              ModalKind
-	modalIdx           int
+	modal                 ModalKind
+	modalIdx              int
+	stickerPickerFirstRow int
 	fileInput          textinput.Model
 	searchInput        textinput.Model
 	userProfile        *backend.UserProfile
@@ -315,6 +324,12 @@ func NewAppModel(ctx context.Context, svc backend.Service) *AppModel {
 		msgFocusIdx:      -1,
 		streamCh:         make(chan tea.Msg, 64),
 	}
+}
+
+// SetGraphicsOutput attaches a synchronized terminal output wrapper for
+// Kitty/iTerm2 inline graphics.
+func (m *AppModel) SetGraphicsOutput(out *GraphicsOutput) {
+	m.gfxOut = out
 }
 
 func (m *AppModel) Init() tea.Cmd {
@@ -546,7 +561,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		seq := m.pendingGfxSeq
 		m.pendingGfxSeq = ""
-		if seq != "" && seq != m.lastGfxSeq {
+		if m.gfxOut == nil && seq != "" && seq != m.lastGfxSeq {
 			m.lastGfxSeq = seq
 			cmds = append(cmds, tea.Raw(seq))
 		}
@@ -645,7 +660,7 @@ func (m *AppModel) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 						break
 					}
 				}
-				if ev.ChatID == m.activeChatID && ev.Message.Kind == "image" {
+				if ev.ChatID == m.activeChatID && isVisualMedia(*ev.Message) {
 					return m, m.requestVisibleThumbnailsCmd()
 				}
 			}
@@ -736,6 +751,10 @@ func (m *AppModel) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if msg.msg != nil {
 					list[i] = *msg.msg
 					m.messages[msg.chatID] = list
+					m.transferThumbEntry(msg.chatID, msg.tempID, msg.msg.ID)
+					if msg.chatID == m.activeChatID && isVisualMedia(*msg.msg) {
+						return m, m.requestVisibleThumbnailsCmd()
+					}
 				}
 				return m, nil
 			}
@@ -790,6 +809,10 @@ func (m *AppModel) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.storeThumbResult(msg)
 		return m, nil
 
+	case stickerThumbLoadedMsg:
+		m.storeStickerThumbResult(msg)
+		return m, nil
+
 	case avatarLoadedMsg:
 		m.storeAvatarResult(msg)
 		return m, nil
@@ -812,12 +835,10 @@ func (m *AppModel) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
-	if msg.Button != tea.MouseLeft || m.modal != ModalNone {
+	if msg.Button != tea.MouseLeft {
 		return m, nil
 	}
 	pt := image.Pt(msg.X, msg.Y)
-	layout := ComputeLayout(m.width, m.height, m.detailsOpen, m.focus)
-
 	now := time.Now()
 	hitID := ""
 	isDouble := false
@@ -828,6 +849,14 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 		m.lastClickAt = now
 		return isDouble
 	}
+
+	if m.modal == ModalStickerPicker {
+		return m.handleStickerPickerMouseClick(pt, recordClick)
+	}
+	if m.modal != ModalNone {
+		return m, nil
+	}
+	layout := ComputeLayout(m.width, m.height, m.detailsOpen, m.focus)
 
 	if pt.In(layout.Chats) {
 		m.setFocus(FocusChats)
@@ -899,8 +928,7 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 						return m, nil
 					}
 					if pt.X >= stkStart {
-						m.openStickerPickerModal()
-						return m, nil
+						return m, m.openStickerPickerModal()
 					}
 				}
 				m.setFocus(FocusComposer)
@@ -916,6 +944,16 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 }
 
 func (m *AppModel) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
+	if m.modal == ModalStickerPicker {
+		stickers := m.availableStickers()
+		_, _, columns, rows := stickerGridGeometry(m.width, m.height)
+		if msg.Button == tea.MouseWheelUp {
+			m.moveStickerSelection(-columns, len(stickers), columns, rows)
+		} else if msg.Button == tea.MouseWheelDown {
+			m.moveStickerSelection(columns, len(stickers), columns, rows)
+		}
+		return m, nil
+	}
 	if m.modal != ModalNone {
 		return m, nil
 	}
@@ -1009,8 +1047,7 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.openFileSendModal()
 			return m, nil
 		case "ctrl+s":
-			m.openStickerPickerModal()
-			return m, nil
+			return m, m.openStickerPickerModal()
 		case "f2":
 			m.detailsOpen = !m.detailsOpen
 			if m.detailsOpen && m.activeChatID != "" {
@@ -1052,7 +1089,7 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "ctrl+s":
 		if m.activeChatID != "" {
-			m.openStickerPickerModal()
+			return m, m.openStickerPickerModal()
 		}
 		return m, nil
 	}
@@ -1210,7 +1247,7 @@ func (m *AppModel) handleConversationKey(ks string) (tea.Model, tea.Cmd) {
 		}
 	case "s":
 		if m.activeChatID != "" {
-			m.openStickerPickerModal()
+			return m, m.openStickerPickerModal()
 		}
 	case "/":
 		if m.activeChatID != "" {
@@ -1377,9 +1414,11 @@ func (m *AppModel) openFileSendModal() {
 	m.fileInput.Focus()
 }
 
-func (m *AppModel) openStickerPickerModal() {
+func (m *AppModel) openStickerPickerModal() tea.Cmd {
 	m.modal = ModalStickerPicker
 	m.modalIdx = 0
+	m.stickerPickerFirstRow = 0
+	return m.requestStickerPickerThumbnailsCmd()
 }
 
 func (m *AppModel) availableStickers() []stickerPreset {
@@ -1759,11 +1798,16 @@ func (m *AppModel) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.modal = ModalNone
 			return m, nil
 		}
+		_, _, columns, rows := stickerGridGeometry(m.width, m.height)
 		switch ks {
-		case "j", "down":
-			m.modalIdx = (m.modalIdx + 1) % len(stickers)
-		case "k", "up":
-			m.modalIdx = (m.modalIdx + len(stickers) - 1) % len(stickers)
+		case "left", "h":
+			m.moveStickerSelection(-1, len(stickers), columns, rows)
+		case "right", "l":
+			m.moveStickerSelection(1, len(stickers), columns, rows)
+		case "down", "j":
+			m.moveStickerSelection(columns, len(stickers), columns, rows)
+		case "up", "k":
+			m.moveStickerSelection(-columns, len(stickers), columns, rows)
 		case "enter":
 			chosen := stickers[m.modalIdx]
 			m.modal = ModalNone
@@ -2405,4 +2449,176 @@ func (m *AppModel) requestVisibleThumbnailsCmd() tea.Cmd {
 		return nil
 	}
 	return tea.Batch(cmds...)
+}
+
+type stickerThumbEntry struct {
+	status thumbStatus
+	proto  ImageProtocol
+	block  thumbBlock
+}
+
+func stickerCacheKey(pkgID, stkID string) string {
+	return pkgID + "/" + stkID
+}
+
+func (m *AppModel) storeStickerThumbResult(msg stickerThumbLoadedMsg) {
+	if m.stickerThumbCache == nil {
+		m.stickerThumbCache = make(map[string]*stickerThumbEntry)
+	}
+	if msg.err != nil {
+		m.stickerThumbCache[msg.key] = &stickerThumbEntry{status: thumbFailed, proto: msg.proto}
+		return
+	}
+	m.stickerThumbCache[msg.key] = &stickerThumbEntry{
+		status: thumbReady,
+		proto:  msg.proto,
+		block:  msg.block,
+	}
+}
+
+func (m *AppModel) transferThumbEntry(chatID, fromMsgID, toMsgID string) {
+	if chatID == "" || fromMsgID == "" || toMsgID == "" || fromMsgID == toMsgID {
+		return
+	}
+	src := m.getThumbEntry(chatID, fromMsgID)
+	if src == nil || src.status == thumbMissing {
+		return
+	}
+	dst := m.getOrCreateThumbEntry(thumbKey(chatID, toMsgID))
+	dst.status = src.status
+	dst.single = src.single
+	dst.album = src.album
+	dst.srcW = src.srcW
+	dst.srcH = src.srcH
+}
+
+func (m *AppModel) requestStickerPickerThumbnailsCmd() tea.Cmd {
+	if m.svc == nil {
+		return nil
+	}
+	stickers := m.availableStickers()
+	if len(stickers) == 0 {
+		return nil
+	}
+	if m.stickerThumbCache == nil {
+		m.stickerThumbCache = make(map[string]*stickerThumbEntry)
+	}
+	proto := m.imageProtocol
+	quality := m.imageQuality
+	fetchSem := m.thumbFetchSem
+	decodeSem := m.thumbDecodeSem
+	var cmds []tea.Cmd
+	for _, s := range stickers {
+		if s.StickerID == "" {
+			continue
+		}
+		key := stickerCacheKey(s.PackageID, s.StickerID)
+		if cur := m.stickerThumbCache[key]; cur != nil && cur.proto == proto && (cur.status == thumbReady || cur.status == thumbLoading) {
+			continue
+		}
+		m.stickerThumbCache[key] = &stickerThumbEntry{status: thumbLoading, proto: proto}
+		pkgID := s.PackageID
+		stkID := s.StickerID
+		var imageID uint32
+		if proto == ProtoKitty {
+			imageID = m.allocKittyID()
+		}
+		cmds = append(cmds, func() tea.Msg {
+			if fetchSem != nil {
+				select {
+				case fetchSem <- struct{}{}:
+				case <-m.ctx.Done():
+					return stickerThumbLoadedMsg{key: key, proto: proto, err: m.ctx.Err()}
+				}
+			}
+			data, err := m.svc.DownloadSticker(m.ctx, pkgID, stkID)
+			if fetchSem != nil {
+				<-fetchSem
+			}
+			if err != nil {
+				return stickerThumbLoadedMsg{key: key, proto: proto, err: err}
+			}
+			if decodeSem != nil {
+				select {
+				case decodeSem <- struct{}{}:
+				case <-m.ctx.Done():
+					return stickerThumbLoadedMsg{key: key, proto: proto, err: m.ctx.Err()}
+				}
+				defer func() { <-decodeSem }()
+			}
+			block, err := decodeAndRenderStickerTile(data, proto, quality, stickerTileWidth-2, stickerTileHeight-1, imageID)
+			return stickerThumbLoadedMsg{key: key, proto: proto, block: block, err: err}
+		})
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *AppModel) moveStickerSelection(delta, count, columns, rows int) {
+	if count <= 0 {
+		m.modalIdx = 0
+		m.stickerPickerFirstRow = 0
+		return
+	}
+	m.modalIdx = max(0, min(count-1, m.modalIdx+delta))
+	m.keepStickerSelectionVisible(count, columns, rows)
+}
+
+func (m *AppModel) keepStickerSelectionVisible(count, columns, rows int) {
+	if count <= 0 {
+		m.stickerPickerFirstRow = 0
+		return
+	}
+	columns = max(1, columns)
+	rows = max(1, rows)
+	m.modalIdx = max(0, min(count-1, m.modalIdx))
+	selectedRow := m.modalIdx / columns
+	if selectedRow < m.stickerPickerFirstRow {
+		m.stickerPickerFirstRow = selectedRow
+	}
+	if selectedRow >= m.stickerPickerFirstRow+rows {
+		m.stickerPickerFirstRow = selectedRow - rows + 1
+	}
+	maxRow := (count - 1) / columns
+	m.stickerPickerFirstRow = max(0, min(m.stickerPickerFirstRow, max(0, maxRow-rows+1)))
+}
+
+func (m *AppModel) handleStickerPickerMouseClick(pt image.Point, recordClick func(string) bool) (tea.Model, tea.Cmd) {
+	modalW, modalH, columns, rows := stickerGridGeometry(m.width, m.height)
+	x := max(0, (m.width-modalW)/2)
+	y := max(0, (m.height-modalH)/2)
+	frame := image.Rect(x, y, x+modalW, y+modalH)
+	if !pt.In(frame) {
+		return m, nil
+	}
+	if pt.Y == frame.Min.Y && pt.X == frame.Max.X-3 {
+		m.modal = ModalNone
+		return m, nil
+	}
+	stickers := m.availableStickers()
+	if len(stickers) == 0 {
+		return m, nil
+	}
+	m.keepStickerSelectionVisible(len(stickers), columns, rows)
+	inner := frame.Inset(1)
+	gridH := min(rows*stickerTileHeight, max(0, inner.Dy()-1))
+	gridRect := image.Rect(inner.Min.X, inner.Min.Y, min(inner.Max.X, inner.Min.X+columns*stickerTileWidth), inner.Min.Y+gridH)
+	if !pt.In(gridRect) {
+		return m, nil
+	}
+	col := (pt.X - gridRect.Min.X) / stickerTileWidth
+	row := (pt.Y - gridRect.Min.Y) / stickerTileHeight
+	idx := (m.stickerPickerFirstRow+row)*columns + col
+	if idx < 0 || idx >= len(stickers) {
+		return m, nil
+	}
+	m.modalIdx = idx
+	chosen := stickers[idx]
+	if recordClick("sticker:" + stickerCacheKey(chosen.PackageID, chosen.StickerID)) {
+		m.modal = ModalNone
+		return m, m.sendStickerCmd(chosen.PackageID, chosen.StickerID)
+	}
+	return m, nil
 }

@@ -71,16 +71,26 @@ func (m *AppModel) View() tea.View {
 		// Overlay modal and/or toast using at most 3 layers total.
 		root := lipgloss.NewLayer(base).X(0).Y(0).Z(0)
 		if m.modal != ModalNone {
-			if m.modal == ModalImageViewer {
+			switch m.modal {
+			case ModalImageViewer:
 				ml, mr, vp := m.buildImageViewerModal(modalStyles)
 				if ml != nil {
 					root.AddLayers(ml)
 					modalRect = mr
 					viewerPlacements = vp
 				}
-			} else if ml, mr := m.renderModalLayer(modalStyles); ml != nil {
-				root.AddLayers(ml)
-				modalRect = mr
+			case ModalStickerPicker:
+				ml, mr, sp := m.buildStickerPickerModal(modalStyles)
+				if ml != nil {
+					root.AddLayers(ml)
+					modalRect = mr
+					viewerPlacements = sp
+				}
+			default:
+				if ml, mr := m.renderModalLayer(modalStyles); ml != nil {
+					root.AddLayers(ml)
+					modalRect = mr
+				}
 			}
 		}
 		if m.toast != "" {
@@ -92,7 +102,7 @@ func (m *AppModel) View() tea.View {
 	}
 
 	m.pendingGfxSeq = ""
-	if m.imageProtocol != ProtoHalfblocks || len(m.activeKittyIDs) > 0 {
+	if m.imageProtocol != ProtoHalfblocks || len(m.activeKittyIDs) > 0 || m.gfxOut != nil {
 		var clipped []inlinePlacement
 		if len(placements) > 0 {
 			clipped = append(clipped, clipInlinePlacementsWithOverlay(placements, histRect, modalRect, toastRect)...)
@@ -100,8 +110,10 @@ func (m *AppModel) View() tea.View {
 		if len(viewerPlacements) > 0 {
 			clipped = append(clipped, clipInlinePlacementsWithOverlay(viewerPlacements, modalRect.Inset(1), toastRect)...)
 		}
-		if len(clipped) > 0 || len(m.activeKittyIDs) > 0 {
-			m.lastPlacements = clipped
+		m.lastPlacements = clipped
+		if m.gfxOut != nil {
+			m.gfxOut.SetDesired(clipped)
+		} else if len(clipped) > 0 || len(m.activeKittyIDs) > 0 {
 			gfxSeq, nextIDs := formatGraphicsOverlay(clipped, m.activeKittyIDs)
 			m.activeKittyIDs = nextIDs
 			m.pendingGfxSeq = gfxSeq
@@ -1331,12 +1343,6 @@ func (m *AppModel) renderModalLayer(styles renderStyles) (*lipgloss.Layer, image
 		}
 		items = append(items, "x  Remove reaction")
 		return m.buildListModal("React", items, styles)
-	case ModalStickerPicker:
-		var items []string
-		for _, s := range m.availableStickers() {
-			items = append(items, s.Label)
-		}
-		return m.buildListModal("Send Sticker (s / Ctrl+S)", items, styles)
 	case ModalChatActions:
 		items := []string{
 			"o  Open chat",
@@ -1536,6 +1542,159 @@ func (m *AppModel) buildImageViewerModal(styles renderStyles) (*lipgloss.Layer, 
 
 	box := framePane(title, m.imageProtocol.String(), true, w, h, lines, styles)
 	rect := image.Rect(x, y, x+w, y+h)
+	return lipgloss.NewLayer(box).X(x).Y(y).Z(1), rect, placements
+}
+
+const (
+	stickerTileWidth  = 14
+	stickerTileHeight = 7
+)
+
+func stickerGridGeometry(width, height int) (modalW, modalH, columns, rows int) {
+	modalW = min(76, max(32, width-6))
+	modalH = min(24, max(12, height-4))
+	columns = max(1, (modalW-2)/stickerTileWidth)
+	rows = max(1, (modalH-4)/stickerTileHeight)
+	return modalW, modalH, columns, rows
+}
+
+func (m *AppModel) buildStickerPickerModal(styles renderStyles) (*lipgloss.Layer, image.Rectangle, []inlinePlacement) {
+	if m.width < 12 || m.height < 8 {
+		return nil, image.Rectangle{}, nil
+	}
+	modalW, modalH, columns, rows := stickerGridGeometry(m.width, m.height)
+	x := max(0, (m.width-modalW)/2)
+	y := max(0, (m.height-modalH)/2)
+	innerW := max(1, modalW-2)
+	innerH := max(1, modalH-2)
+	gridH := max(0, innerH-1)
+
+	stickers := m.availableStickers()
+	lines := make([]string, innerH)
+	var placements []inlinePlacement
+
+	if len(stickers) == 0 {
+		msg := "No stickers available"
+		mw := min(innerW, displayWidth(msg))
+		lines[gridH/2] = strings.Repeat(" ", centeredX(innerW, mw)) + renderLine(styles.Muted, msg, mw)
+	} else {
+		m.keepStickerSelectionVisible(len(stickers), columns, rows)
+		first := m.stickerPickerFirstRow * columns
+		gridW := columns * stickerTileWidth
+		rightPadW := max(0, innerW-gridW)
+		rightPad := ""
+		if rightPadW > 0 {
+			rightPad = styles.Base.Render(strings.Repeat(" ", rightPadW))
+		}
+
+		for r := 0; r < rows; r++ {
+			baseLine := r * stickerTileHeight
+			if baseLine >= gridH {
+				break
+			}
+			tileH := min(stickerTileHeight, gridH-baseLine)
+			rowBuilders := make([]strings.Builder, tileH)
+
+			for c := 0; c < columns; c++ {
+				idx := first + r*columns + c
+				tileW := min(stickerTileWidth, innerW-c*stickerTileWidth)
+				if tileW <= 0 {
+					continue
+				}
+				if idx >= len(stickers) {
+					blank := styles.Base.Render(strings.Repeat(" ", tileW))
+					for tr := 0; tr < tileH; tr++ {
+						rowBuilders[tr].WriteString(blank)
+					}
+					continue
+				}
+
+				stk := stickers[idx]
+				st := styles.Base
+				if idx == m.modalIdx {
+					st = styles.Selected
+				}
+				var entry *stickerThumbEntry
+				if m.stickerThumbCache != nil {
+					entry = m.stickerThumbCache[stickerCacheKey(stk.PackageID, stk.StickerID)]
+				}
+
+				switch {
+				case entry != nil && entry.status == thumbReady && entry.proto == m.imageProtocol &&
+					entry.block.Protocol != ProtoHalfblocks && entry.block.Width > 0 && entry.block.Height > 0:
+					imgX := x + 1 + c*stickerTileWidth + max(0, (tileW-entry.block.Width)/2)
+					imgY := y + 1 + baseLine + max(0, (tileH-entry.block.Height)/2)
+					placements = append(placements, inlinePlacement{
+						Protocol: entry.block.Protocol,
+						ImageID:  entry.block.ImageID,
+						X:        imgX,
+						Y:        imgY,
+						Width:    entry.block.Width,
+						Height:   entry.block.Height,
+						Text:     entry.block.Transmit,
+					})
+					blank := st.Render(strings.Repeat(" ", tileW))
+					for tr := 0; tr < tileH; tr++ {
+						rowBuilders[tr].WriteString(blank)
+					}
+				case entry != nil && entry.status == thumbReady && entry.proto == m.imageProtocol &&
+					entry.block.Protocol == ProtoHalfblocks && len(entry.block.Rows) > 0:
+					topPad := max(0, (tileH-len(entry.block.Rows))/2)
+					leftPad := max(0, (tileW-entry.block.Width)/2)
+					rightTilePad := max(0, tileW-leftPad-entry.block.Width)
+					blank := st.Render(strings.Repeat(" ", tileW))
+					for tr := 0; tr < tileH; tr++ {
+						rowIdx := tr - topPad
+						if rowIdx >= 0 && rowIdx < len(entry.block.Rows) {
+							if leftPad > 0 {
+								rowBuilders[tr].WriteString(st.Render(strings.Repeat(" ", leftPad)))
+							}
+							rowBuilders[tr].WriteString(entry.block.Rows[rowIdx])
+							if rightTilePad > 0 {
+								rowBuilders[tr].WriteString(st.Render(strings.Repeat(" ", rightTilePad)))
+							}
+						} else {
+							rowBuilders[tr].WriteString(blank)
+						}
+					}
+				default:
+					fallback := "[Sticker]"
+					if entry != nil && entry.status == thumbLoading {
+						fallback = "Loading…"
+					}
+					fallback = ansi.Truncate(fallback, tileW, "")
+					fw := displayWidth(fallback)
+					leftPad := max(0, (tileW-fw)/2)
+					rightTilePad := max(0, tileW-leftPad-fw)
+					blank := st.Render(strings.Repeat(" ", tileW))
+					mid := tileH / 2
+					for tr := 0; tr < tileH; tr++ {
+						if tr == mid {
+							rowBuilders[tr].WriteString(st.Render(strings.Repeat(" ", leftPad) + fallback + strings.Repeat(" ", rightTilePad)))
+						} else {
+							rowBuilders[tr].WriteString(blank)
+						}
+					}
+				}
+			}
+
+			for tr := 0; tr < tileH; tr++ {
+				if rightPad != "" {
+					rowBuilders[tr].WriteString(rightPad)
+				}
+				lines[baseLine+tr] = rowBuilders[tr].String()
+			}
+		}
+
+		footer := "←/→/↑/↓ select • Enter send • Esc/q close"
+		if m.modalIdx >= 0 && m.modalIdx < len(stickers) {
+			footer = stickers[m.modalIdx].Label + "  •  " + footer
+		}
+		lines[innerH-1] = renderLine(styles.Muted, footer, innerW)
+	}
+
+	box := framePane("Stickers (s / Ctrl+S)", "×", true, modalW, modalH, lines, styles)
+	rect := image.Rect(x, y, x+modalW, y+modalH)
 	return lipgloss.NewLayer(box).X(x).Y(y).Z(1), rect, placements
 }
 
